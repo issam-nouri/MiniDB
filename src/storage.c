@@ -1,26 +1,40 @@
 
 #include "storage.h"
+
 #include "storage_linear.h"
 #include "storage_hashmap.h"
+#include "storage_btree.h"
 
 static StorageMode active_mode = STORAGE_LINEAR;
 static int initialized = 0;
 
-/* Initialiser le moteur choisi */
 int storage_init(StorageMode mode)
 {
     if (initialized)
         return 0;
 
-    if (mode == STORAGE_HASHMAP)
+    int ok = 0;
+
+    switch (mode)
     {
-        if (!storage_hashmap_init())
+        case STORAGE_LINEAR:
+            ok = 1;
+            break;
+
+        case STORAGE_HASHMAP:
+            ok = storage_hashmap_init();
+            break;
+
+        case STORAGE_BTREE:
+            ok = storage_btree_init();
+            break;
+
+        default:
             return 0;
     }
-    else if (mode != STORAGE_LINEAR)
-    {
+
+    if (!ok)
         return 0;
-    }
 
     active_mode = mode;
     initialized = 1;
@@ -28,38 +42,66 @@ int storage_init(StorageMode mode)
     return 1;
 }
 
-/* SET : choisir l'algorithme */
 int storage_set(const char *key, int value)
 {
     if (!initialized)
         return 0;
 
-    if (active_mode == STORAGE_HASHMAP)
-        return storage_hashmap_set(key, value);
+    switch (active_mode)
+    {
+        case STORAGE_LINEAR:
+            return storage_linear_set(key, value);
 
-    return storage_linear_set(key, value);
+        case STORAGE_HASHMAP:
+            return storage_hashmap_set(key, value);
+
+        case STORAGE_BTREE:
+            return storage_btree_set(key, value);
+
+        default:
+            return 0;
+    }
 }
 
-/* GET : choisir l'algorithme */
 int storage_get(const char *key, int *value)
 {
     if (!initialized)
         return 0;
 
-    if (active_mode == STORAGE_HASHMAP)
-        return storage_hashmap_get(key, value);
+    switch (active_mode)
+    {
+        case STORAGE_LINEAR:
+            return storage_linear_get(key, value);
 
-    return storage_linear_get(key, value);
+        case STORAGE_HASHMAP:
+            return storage_hashmap_get(key, value);
+
+        case STORAGE_BTREE:
+            return storage_btree_get(key, value);
+
+        default:
+            return 0;
+    }
 }
 
-/* Fermer le moteur */
 void storage_close(void)
 {
     if (!initialized)
         return;
 
-    if (active_mode == STORAGE_HASHMAP)
-        storage_hashmap_close();
+    switch (active_mode)
+    {
+        case STORAGE_LINEAR:
+            break;
+
+        case STORAGE_HASHMAP:
+            storage_hashmap_close();
+            break;
+
+        case STORAGE_BTREE:
+            storage_btree_close();
+            break;
+    }
 
     initialized = 0;
 }

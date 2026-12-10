@@ -25,7 +25,7 @@ int main(void)
        CHOIX DE L'ALGORITHME DE STOCKAGE
        ===================================== */
 
-    if (!storage_init(STORAGE_LINEAR))
+    if (!storage_init(STORAGE_BTREE))
     {
         printf("Erreur : impossible d'initialiser MiniDB.\n");
         return 1;
