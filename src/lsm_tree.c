@@ -4,18 +4,11 @@
 #include <string.h>
 #include <errno.h>
 #include <dirent.h>
+
 static int lsm_wal_recover(LSMTree *tree);
 
-static int lsm_apply_set(LSMTree *tree,
-                         const char *key,
-                         int value,
-                         int write_wal);
-/*
- * Ajouter une operation SET au journal WAL.
- * Retourne 1 en cas de succes, 0 en cas d'erreur.
- */
-static int lsm_wal_append_set(const char *key, int value)
-{
+/* Enregistrer une operation SET dans le WAL */
+static int lsm_wal_append_set(const char *key, int value){
     FILE *file = fopen(LSM_WAL_PATH, "a");
 
     if (file == NULL)
@@ -27,38 +20,49 @@ static int lsm_wal_append_set(const char *key, int value)
     int success = 1;
 
     if (fprintf(file, "SET %s %d\n", key, value) < 0)
-    {
         success = 0;
-    }
 
     if (fclose(file) == EOF)
-    {
         success = 0;
-    }
 
     return success;
 }
 
-
 /*
- * Initialiser le moteur LSM-Tree.
- * Reconstruire la MemTable a partir du WAL.
+ * Appliquer un SET dans la MemTable B-Tree RAM.
+ * write_wal = 1 : enregistrer dans le WAL
+ * write_wal = 0 : recovery, ne pas reecrire le WAL
  */
+static int lsm_apply_set(LSMTree *tree, const char *key, int value, int write_wal){
+    if (tree == NULL || key == NULL)
+        return 0;
+
+    size_t key_length = strlen(key);
+
+    if (key_length == 0 || key_length >= LSM_KEY_SIZE ||
+        strpbrk(key, " \t\r\n") != NULL)
+        return 0;
+
+    /* Enregistrer l'operation dans le WAL */
+    if (write_wal && !lsm_wal_append_set(key, value))
+        return 0;
+
+    /* Inserer ou mettre a jour dans le B-Tree RAM */
+    return btree_ram_set(&tree->memtable, key, value);
+}
+
+
 int lsm_tree_init(LSMTree *tree)
 {
     if (tree == NULL)
-    {
         return 0;
-    }
 
-    /* Initialiser une MemTable vide */
-    tree->memtable.head = NULL;
-    tree->memtable.count = 0;
+    /* Initialiser la MemTable B-Tree RAM */
+    btree_ram_init(&tree->memtable);
 
     /* Recuperer les donnees du WAL */
     if (!lsm_wal_recover(tree))
     {
-        /* Liberer les noeuds crees si le recovery echoue */
         lsm_tree_close(tree);
         return 0;
     }
@@ -134,73 +138,6 @@ static int lsm_wal_recover(LSMTree *tree)
     return success;
 }
 
-/*
- * Appliquer un SET dans la MemTable.
- *
- * write_wal = 1 : enregistrer dans le WAL
- * write_wal = 0 : ne pas enregistrer (recovery)
- */
-static int lsm_apply_set(LSMTree *tree, const char *key,
-                         int value, int write_wal)
-{
-    if (tree == NULL || key == NULL)
-    {
-        return 0;
-    }
-
-    size_t key_length = strlen(key);
-
-    if (key_length == 0 || key_length >= LSM_KEY_SIZE)
-    {
-        return 0;
-    }
-
-    MemTableNode **current = &tree->memtable.head;
-
-    /* Chercher la position dans la liste triee */
-    while (*current != NULL &&
-           strcmp((*current)->key, key) < 0)
-    {
-        current = &(*current)->next;
-    }
-
-    /* Cas 1 : la cle existe deja */
-    if (*current != NULL &&
-        strcmp((*current)->key, key) == 0)
-    {
-        if (write_wal && !lsm_wal_append_set(key, value))
-        {
-            return 0;
-        }
-
-        (*current)->value = value;
-        return 1;
-    }
-
-    /* Cas 2 : nouvelle cle */
-    MemTableNode *new_node = malloc(sizeof(MemTableNode));
-
-    if (new_node == NULL)
-    {
-        return 0;
-    }
-
-    strcpy(new_node->key, key);
-    new_node->value = value;
-
-    if (write_wal && !lsm_wal_append_set(key, value))
-    {
-        free(new_node);
-        return 0;
-    }
-
-    new_node->next = *current;
-    *current = new_node;
-
-    tree->memtable.count++;
-
-    return 1;
-}
 
 /*
  * SET normal : enregistrer dans le WAL,
@@ -357,71 +294,45 @@ static int lsm_sstable_get(const char *key, int *value)
 
     return found;
 }
- 
+
 /*
- * GET : rechercher une cle dans la MemTable.
- * Retourner 1 si elle existe, sinon 0.
+ * GET : chercher d'abord dans la MemTable B-Tree ram,
+ * puis dans les SSTables si la cle est absente
  */
-int lsm_tree_get(const LSMTree *tree,
-                 const char *key,
-                 int *value)
-{
+int lsm_tree_get(const LSMTree *tree, const char *key, int *value){
     if (tree == NULL || key == NULL || value == NULL)
-    {
         return 0;
-    }
 
-    /* Etape 1 : chercher dans la MemTable */
-    const MemTableNode *current = tree->memtable.head;
+    if (key[0] == '\0' || strlen(key) >= LSM_KEY_SIZE)
+        return 0;
 
-    while (current != NULL)
-    {
-        int comparison = strcmp(current->key, key);
+    /* 1- recherche dans le B-Tree RAM */
+    if (btree_ram_get(&tree->memtable, key, value))
+        return 1;
 
-        if (comparison == 0)
-        {
-            *value = current->value;
-            return 1;
-        }
-
-        if (comparison > 0)
-        {
-            break;
-        }
-
-        current = current->next;
-    }
-
-    /* Etape 2 : chercher dans les SSTables */
+    /* 2 -recherche dans les SSTables */
     return lsm_sstable_get(key, value);
 }
 
 /*
  * Fermer le moteur et liberer la memoire.
  */
+
 void lsm_tree_close(LSMTree *tree)
 {
     if (tree == NULL)
-    {
         return;
-    }
 
-    MemTableNode *current = tree->memtable.head;
-
-    while (current != NULL)
-    {
-        MemTableNode *next = current->next;
-
-        free(current);
-
-        current = next;
-    }
-
-    tree->memtable.head = NULL;
-    tree->memtable.count = 0;
+    btree_ram_free(&tree->memtable);
 }
 
 
+/* Ecrire une cle et sa valeur dans une SSTable */
+static int lsm_write_entry(const char *key, int value, void *context){
+    FILE *file = context;
+
+    return fprintf(file, "%s %d\n", key, value) >= 0;
+}
 /*
  * Ecrire la MemTable triee dans une nouvelle SSTable.
  *
@@ -430,7 +341,7 @@ void lsm_tree_close(LSMTree *tree)
  */
 int lsm_tree_write_sstable(const LSMTree *tree)
 {
-    if (tree == NULL || tree->memtable.head == NULL)
+    if (tree == NULL || tree->memtable.count == 0)
     {
         return 0;
     }
@@ -485,19 +396,11 @@ int lsm_tree_write_sstable(const LSMTree *tree)
         }
 
         int success = 1;
-
-        /* Parcourir la liste chainee triee */
-        for (const MemTableNode *node = tree->memtable.head;
-             node != NULL;
-             node = node->next)
-        {
-            if (fprintf(file, "%s %d\n",
-                        node->key, node->value) < 0)
-            {
-                success = 0;
-                break;
-            }
+        /* Parcourir le B-Tree RAM dans l'ordre des cles */
+        if (!btree_ram_foreach(&tree->memtable, lsm_write_entry, file)){
+            success = 0;
         }
+
 
         if (fclose(file) == EOF)
         {
@@ -525,25 +428,34 @@ int lsm_tree_write_sstable(const LSMTree *tree)
     return 0;
 }
 
-/*
- * Flush manuel de la MemTable.
- * Le WAL n'est pas encore nettoye.
- */
+
+/* Ecrire la MemTable sur disque et vider le WAL */
 int lsm_tree_flush(LSMTree *tree)
 {
-    if (tree == NULL || tree->memtable.head == NULL)
-    {
+    if (tree == NULL || tree->memtable.count == 0)
         return 0;
-    }
 
-    /* 1. Ecrire les donnees sur disque */
+    /* 1. Ecrire les donnees dans une SSTable */
     if (!lsm_tree_write_sstable(tree))
+        return 0;
+
+    /* 2. Vider le WAL apres la creation de la SSTable */
+    FILE *wal = fopen(LSM_WAL_PATH, "w");
+
+    if (wal == NULL)
     {
+        perror("Erreur nettoyage WAL");
         return 0;
     }
 
-    /* 2. Liberer les noeuds de la MemTable */
-    lsm_tree_close(tree);
+    if (fclose(wal) == EOF)
+    {
+        perror("Erreur fermeture WAL");
+        return 0;
+    }
+
+    /* 3. Liberer la MemTable */
+    btree_ram_free(&tree->memtable);
 
     return 1;
 }
