@@ -9,9 +9,11 @@ typedef struct {
     size_t visited;
 } VisitContext;
 
-static int check_sorted(const char *key, int value, void *context)
+static int check_sorted(const char *key, int value, int deleted, void *context)
 {
     (void)value;
+    (void)deleted;
+
     VisitContext *check = context;
     if (check->visited > 0 && strcmp(check->previous, key) >= 0)
         return 0;

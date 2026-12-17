@@ -4,6 +4,7 @@
 #include <string.h>
 #include <errno.h>
 #include <dirent.h>
+#include <limits.h>
 
 static int lsm_wal_recover(LSMTree *tree);
 
@@ -27,7 +28,27 @@ static int lsm_wal_append_set(const char *key, int value){
 
     return success;
 }
+/* enregistrer un delete dans le wal */
+static int lsm_wal_append_delete(const char *key)
+{
+    FILE *file = fopen(LSM_WAL_PATH, "a");
 
+    if (file == NULL)
+    {
+        perror("Erreur ouverture WAL");
+        return 0;
+    }
+
+    int success = 1;
+
+    if (fprintf(file, "DELETE %s\n", key) < 0)
+        success = 0;
+
+    if (fclose(file) == EOF)
+        success = 0;
+
+    return success;
+}
 /*
  * Appliquer un SET dans la MemTable B-Tree RAM.
  * write_wal = 1 : enregistrer dans le WAL
@@ -51,6 +72,23 @@ static int lsm_apply_set(LSMTree *tree, const char *key, int value, int write_wa
     return btree_ram_set(&tree->memtable, key, value);
 }
 
+/* supprimer une cle dans la memtable */
+static int lsm_apply_delete(LSMTree *tree, const char *key, int write_wal)
+{
+    if (tree == NULL || key == NULL)
+        return 0;
+
+    if (key[0] == '\0' || strlen(key) >= LSM_KEY_SIZE ||
+        strpbrk(key, " \t\r\n") != NULL)
+        return 0;
+
+    /* enregistrer dans le wal */
+    if (write_wal && !lsm_wal_append_delete(key))
+        return 0;
+
+    /* ajouter le tombstone dans la memtable */
+    return btree_ram_delete(&tree->memtable, key);
+}
 
 int lsm_tree_init(LSMTree *tree)
 {
@@ -72,8 +110,7 @@ int lsm_tree_init(LSMTree *tree)
 
 
 /*
- * WAL Recovery : reconstruire la MemTable
- * a partir des operations enregistrees.
+ * WAL Recovery : reconstruire la MemTable a partir des operations enregistrees.
  */
 static int lsm_wal_recover(LSMTree *tree)
 {
@@ -107,19 +144,23 @@ static int lsm_wal_recover(LSMTree *tree)
             break;
         }
 
-        /* Lire une operation SET */
-        if (strncmp(line, "SET ", 4) != 0 ||
-            sscanf(line + 4, "%49s %d %c",
-                   key, &value, &extra) != 2)
+        /* recuperer les operations set et delete */
+        int ok = 0;
+
+        if (strncmp(line, "SET ", 4) == 0)
         {
-            fprintf(stderr, "WAL : operation invalide\n");
-            success = 0;
-            break;
+            if (sscanf(line + 4, "%49s %d %c", key, &value, &extra) == 2)
+                ok = lsm_apply_set(tree, key, value, 0);
+        }
+        else if (strncmp(line, "DELETE ", 7) == 0)
+        {
+            if (sscanf(line + 7, "%49s %c", key, &extra) == 1)
+                ok = lsm_apply_delete(tree, key, 0);
         }
 
-        /* Reconstruire en RAM sans reecrire le WAL */
-        if (!lsm_apply_set(tree, key, value, 0))
+        if (!ok)
         {
+            fprintf(stderr, "WAL : operation invalide\n");
             success = 0;
             break;
         }
@@ -148,6 +189,11 @@ int lsm_tree_set(LSMTree *tree, const char *key, int value)
     return lsm_apply_set(tree, key, value, 1);
 }
 
+/* supprimer une cle */
+int lsm_tree_delete(LSMTree *tree, const char *key)
+{
+    return lsm_apply_delete(tree, key, 1);
+}
 
 /*
  * Rechercher une cle dans les SSTables.
@@ -169,6 +215,7 @@ static int lsm_sstable_get(const char *key, int *value)
 
     unsigned int newest_id = 0;
     int newest_value = 0;
+    int newest_deleted = 0;
     int found = 0;
     int error = 0;
     struct dirent *entry;
@@ -238,16 +285,14 @@ static int lsm_sstable_get(const char *key, int *value)
 
         char line[256];
         char file_key[LSM_KEY_SIZE];
+        char text_value[50];
         char extra;
-        int file_value;
         int file_error = 0;
 
         /* Parcourir les cles triees du fichier */
         while (fgets(line, sizeof(line), file) != NULL)
         {
-            if (strchr(line, '\n') == NULL ||
-                sscanf(line, "%49s %d %c",
-                       file_key, &file_value, &extra) != 2)
+            if (strchr(line, '\n') == NULL || sscanf(line, "%49s %49s %c", file_key, text_value, &extra) != 2)
             {
                 file_error = 1;
                 break;
@@ -257,8 +302,26 @@ static int lsm_sstable_get(const char *key, int *value)
 
             if (comparison == 0)
             {
+                if (strcmp(text_value, "TOMBSTONE") == 0)
+                {
+                    newest_deleted = 1;
+                }
+                else
+                {
+                    char *end;
+                    errno = 0;
+                    long number = strtol(text_value, &end, 10);
+
+                    if (errno == ERANGE || *end != '\0' || number < INT_MIN || number > INT_MAX){
+                        file_error = 1;
+                        break;
+                    }
+
+                    newest_value = (int)number;
+                    newest_deleted = 0;
+                }
+
                 newest_id = id;
-                newest_value = file_value;
                 found = 1;
                 break;
             }
@@ -289,10 +352,10 @@ static int lsm_sstable_get(const char *key, int *value)
     if (error)
         return 0;
 
-    if (found)
-        *value = newest_value;
+    if (found && !newest_deleted)
+    *value = newest_value;
 
-    return found;
+    return found && !newest_deleted;
 }
 
 /*
@@ -306,11 +369,16 @@ int lsm_tree_get(const LSMTree *tree, const char *key, int *value){
     if (key[0] == '\0' || strlen(key) >= LSM_KEY_SIZE)
         return 0;
 
-    /* 1- recherche dans le B-Tree RAM */
-    if (btree_ram_get(&tree->memtable, key, value))
+    /* chercher d'abord dans la memtable */
+    int status = btree_ram_get_status(&tree->memtable, key, value);
+
+    if (status == 1)
         return 1;
 
-    /* 2 -recherche dans les SSTables */
+    if (status == 2)
+        return 0;
+
+    /* chercher sur disque si la cle est absente de la ram */
     return lsm_sstable_get(key, value);
 }
 
@@ -327,15 +395,19 @@ void lsm_tree_close(LSMTree *tree)
 }
 
 
-/* Ecrire une cle et sa valeur dans une SSTable */
-static int lsm_write_entry(const char *key, int value, void *context){
+/* ecrire une cle dans la sstable */
+static int lsm_write_entry(const char *key, int value, int deleted, void *context)
+{
     FILE *file = context;
+
+    if (deleted)
+        return fprintf(file, "%s TOMBSTONE\n", key) >= 0;
 
     return fprintf(file, "%s %d\n", key, value) >= 0;
 }
+
 /*
  * Ecrire la MemTable triee dans une nouvelle SSTable.
- *
  * Cette premiere version conserve la MemTable et le WAL.
  * Retourne 1 si la SSTable est creee, sinon 0.
  */
