@@ -9,6 +9,7 @@
 #define LSM_KEY_SIZE 50
 #define LSM_WAL_PATH "data/lsm.wal"
 #define LSM_SSTABLE_DIR "data/sstables"
+#define LSM_MEMTABLE_MAX_KEYS 100
 
 /* Le moteur lsm-tree */
 typedef struct LSMTree {

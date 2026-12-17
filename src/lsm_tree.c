@@ -180,19 +180,29 @@ static int lsm_wal_recover(LSMTree *tree)
 }
 
 
-/*
- * SET normal : enregistrer dans le WAL,
- * puis appliquer dans la MemTable.
- */
+/* ajouter une cle et verifier la taille de la memtable */
 int lsm_tree_set(LSMTree *tree, const char *key, int value)
 {
-    return lsm_apply_set(tree, key, value, 1);
-}
+    if (!lsm_apply_set(tree, key, value, 1))
+        return 0;
 
-/* supprimer une cle */
+    /* flush automatique si la memtable est pleine */
+    if (tree->memtable.count >= LSM_MEMTABLE_MAX_KEYS)
+        return lsm_tree_flush(tree);
+
+    return 1;
+}
+/* supprimer une cle et verifier la taille de la memtable */
 int lsm_tree_delete(LSMTree *tree, const char *key)
 {
-    return lsm_apply_delete(tree, key, 1);
+    if (!lsm_apply_delete(tree, key, 1))
+        return 0;
+
+    /* flush automatique si la memtable est pleine */
+    if (tree->memtable.count >= LSM_MEMTABLE_MAX_KEYS)
+        return lsm_tree_flush(tree);
+
+    return 1;
 }
 
 /*
