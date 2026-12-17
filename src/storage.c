@@ -1,13 +1,17 @@
-
 #include "storage.h"
 
 #include "storage_linear.h"
 #include "storage_hashmap.h"
 #include "storage_btree.h"
+#include "btree_ram.h"
 
 static StorageMode active_mode = STORAGE_LINEAR;
+
 static int initialized = 0;
 
+static BTreeRam ram;
+
+/* Initialisation du moteur */
 int storage_init(StorageMode mode)
 {
     if (initialized)
@@ -29,6 +33,11 @@ int storage_init(StorageMode mode)
             ok = storage_btree_init();
             break;
 
+        case STORAGE_BTREE_RAM:
+            btree_ram_init(&ram);
+            ok = 1;
+            break;
+
         default:
             return 0;
     }
@@ -42,6 +51,7 @@ int storage_init(StorageMode mode)
     return 1;
 }
 
+/* SET */
 int storage_set(const char *key, int value)
 {
     if (!initialized)
@@ -58,11 +68,15 @@ int storage_set(const char *key, int value)
         case STORAGE_BTREE:
             return storage_btree_set(key, value);
 
+        case STORAGE_BTREE_RAM:
+            return btree_ram_set(&ram, key, value);
+
         default:
             return 0;
     }
 }
 
+/* GET */
 int storage_get(const char *key, int *value)
 {
     if (!initialized)
@@ -79,11 +93,15 @@ int storage_get(const char *key, int *value)
         case STORAGE_BTREE:
             return storage_btree_get(key, value);
 
+        case STORAGE_BTREE_RAM:
+            return btree_ram_get(&ram, key, value);
+
         default:
             return 0;
     }
 }
 
+/* Fermeture du moteur */
 void storage_close(void)
 {
     if (!initialized)
@@ -100,6 +118,10 @@ void storage_close(void)
 
         case STORAGE_BTREE:
             storage_btree_close();
+            break;
+
+        case STORAGE_BTREE_RAM:
+            btree_ram_free(&ram);
             break;
     }
 

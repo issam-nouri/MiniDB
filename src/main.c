@@ -14,7 +14,7 @@ void to_uppercase(char *str)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     char input[100];
     char operation[16];
@@ -25,13 +25,29 @@ int main(void)
        CHOIX DE L'ALGORITHME DE STOCKAGE
        ===================================== */
 
-    if (!storage_init(STORAGE_BTREE))
+    StorageMode mode = STORAGE_BTREE;
+
+    if (argc == 2 && strcmp(argv[1], "ram") == 0)
+    {
+        mode = STORAGE_BTREE_RAM;
+    }
+    else if (argc > 2 ||
+            (argc == 2 && strcmp(argv[1], "disk") != 0))
+    {
+        fprintf(stderr, "Usage: %s [disk|ram]\n", argv[0]);
+        return 1;
+    }
+
+    if (!storage_init(mode))
     {
         printf("Erreur : impossible d'initialiser MiniDB.\n");
         return 1;
     }
 
-    printf("MiniDB started!\n");
+    if (mode == STORAGE_BTREE_RAM)
+        printf("MiniDB RAM (volatile)\n");
+    else
+        printf("MiniDB Disk\n");
 
     while (1)
     {
