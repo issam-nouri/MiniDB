@@ -8,9 +8,56 @@
 #include <errno.h>
 #include <limits.h>
 
+#include <stdlib.h>
+#include <ctype.h>
+
 #define LOG_FILE   "data/data.log"
 #define INDEX_FILE "data/index.btree"
 #define TEMP_INDEX "data/index.btree.tmp"
+
+static int parse_record(char *line, char *key, int *value)
+{
+    char *sep = strpbrk(line, " \t");
+
+    if (!sep || sep == line ||
+        (size_t)(sep - line) >= KEY_SIZE)
+        return 0;
+
+    *sep = '\0';
+
+    if (strpbrk(line, "\r\n\v\f"))
+        return 0;
+
+    char *start = sep + 1;
+
+    while (*start == ' ' || *start == '\t')
+        start++;
+
+    if (*start != '+' && *start != '-' &&
+        !isdigit((unsigned char)*start))
+        return 0;
+
+    char *end;
+    errno = 0;
+
+    long n = strtol(start, &end, 10);
+
+    if (end == start ||
+        errno == ERANGE ||
+        n < INT_MIN ||
+        n > INT_MAX)
+        return 0;
+
+    end += strspn(end, " \t\r");
+
+    if (strcmp(end, "\n") != 0)
+        return 0;
+
+    strcpy(key, line);
+    *value = (int)n;
+
+    return 1;
+}
 
 /*
  * Creer un index persistant a partir du log existant.
@@ -80,12 +127,8 @@ static int create_index_from_log(void)
 
         char key[KEY_SIZE];
         int value;
-        char extra;
 
-        // Format attendu : Alice 90
-        if (sscanf(line, "%49s %d %c",
-                   key, &value, &extra) != 2)
-        {
+        if(!parse_record(line,key,&value)){
             ok = 0;
             break;
         }
@@ -147,7 +190,7 @@ int storage_btree_set(const char *key, int value)
 {
     if (key == NULL || key[0] == '\0' ||
         strlen(key) >= KEY_SIZE ||
-        strpbrk(key, " \t\r\n") != NULL)
+        strpbrk(key, " \t\r\n\v\f") != NULL)
         return 0;
 
     FILE *log = fopen(LOG_FILE, "ab");
@@ -193,7 +236,6 @@ int storage_btree_get(const char *key, int *value)
 
     int64_t offset;
 
-    // 1. Recherche dans index.btree
     if (!btree_disk_find_offset(
             INDEX_FILE, key, &offset))
         return 0;
@@ -201,7 +243,6 @@ int storage_btree_get(const char *key, int *value)
     if (offset < 0 || offset > LONG_MAX)
         return 0;
 
-    // 2. Lecture de data.log
     FILE *log = fopen(LOG_FILE, "rb");
 
     if (log == NULL)
@@ -215,19 +256,20 @@ int storage_btree_get(const char *key, int *value)
 
     char stored_key[KEY_SIZE];
     int stored_value;
+    char line[256];
 
-    int read_ok = fscanf(
-        log, "%49s %d", stored_key, &stored_value
-    ) == 2;
+    int read_ok =
+        fgets(line, sizeof(line), log) != NULL &&
+        parse_record(line, stored_key, &stored_value);
 
     int close_ok = fclose(log) == 0;
 
-    // 3. Verifier et retourner la valeur
     if (!read_ok || !close_ok ||
         strcmp(key, stored_key) != 0)
         return 0;
 
     *value = stored_value;
+
     return 1;
 }
 
