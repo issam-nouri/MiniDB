@@ -6,6 +6,7 @@
 data/data.log
 data/sstables/*
 data/*.tmp
+data/*.btree
 
 #preserve data directory
 !data/.gitkeep
