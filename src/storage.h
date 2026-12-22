@@ -1,4 +1,3 @@
-
 #ifndef STORAGE_H
 #define STORAGE_H
 
@@ -6,7 +5,8 @@ typedef enum
 {
     STORAGE_LINEAR,
     STORAGE_HASHMAP,
-    STORAGE_BTREE
+    STORAGE_BTREE,
+    STORAGE_BTREE_RAM
 } StorageMode;
 
 int storage_init(StorageMode mode);

@@ -5,3 +5,7 @@
 # Données locales de la base de données
 data/data.log
 data/sstables/*
+data/*.tmp
+
+#preserve data directory
+!data/.gitkeep
