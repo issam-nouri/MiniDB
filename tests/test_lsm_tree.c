@@ -3,21 +3,45 @@
 
 #include "lsm_tree.h"
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef _WIN32
+    #include <direct.h>
+    #define MAKE_DIR(path) _mkdir(path)
+#else
+    #include <sys/stat.h>
+    #define MAKE_DIR(path) mkdir(path, 0700)
+#endif
+
 int main(void)
 {
-    /* Creer un environnement de test separe */
-    char test_dir[] = "/tmp/minidb-lsm-XXXXXX";
+/* Creer un environnement de test separe */
+char test_dir[100];
+unsigned int i = 0;
 
-    assert(mkdtemp(test_dir) != NULL);
-    assert(chdir(test_dir) == 0);
-    assert(mkdir("data", 0700) == 0);
-    assert(mkdir("data/sstables", 0700) == 0);
+while (1)
+{
+    snprintf(test_dir, sizeof(test_dir),
+             "test_lsm_tree_%u", i++);
+
+    if (MAKE_DIR(test_dir) == 0)
+        break;
+
+    if (errno != EEXIST)
+    {
+        perror("Erreur creation dossier de test");
+        return 1;
+    }
+}
+
+     assert(chdir(test_dir) == 0);
+     assert(MAKE_DIR("data") == 0);
+    assert(MAKE_DIR("data/sstables") == 0);
 
     LSMTree tree;
     int value;

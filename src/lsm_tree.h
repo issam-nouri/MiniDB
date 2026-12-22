@@ -10,6 +10,7 @@
 #define LSM_WAL_PATH "data/lsm.wal"
 #define LSM_SSTABLE_DIR "data/sstables"
 #define LSM_MEMTABLE_MAX_KEYS 100
+#define LSM_COMPACTION_THRESHOLD 4
 
 /* Le moteur lsm-tree */
 typedef struct LSMTree {
@@ -36,5 +37,8 @@ int lsm_tree_write_sstable(const LSMTree *tree);
 
 /* Flush manuel */
 int lsm_tree_flush(LSMTree *tree);
+
+/* Compaction manuelle des SSTables */
+int lsm_tree_compact(LSMTree *tree);
 
 #endif
