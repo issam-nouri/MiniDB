@@ -1,3 +1,7 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "replica.h"
 #include "snapshot.h"
 
@@ -10,22 +14,21 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef REPLICA_STATE_FILE
-#define REPLICA_STATE_FILE "replica.state"
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
 #endif
 
-#ifndef REPLICA_SNAPSHOT_FILE
-#define REPLICA_SNAPSHOT_FILE "replica_received.snap"
-#endif
+#define PROTO_LINE_MAX  128
+#define PROTO_CMD_MAX   1024
+#define PATH_BUF_MAX    256
+#define TMP_PATH_MAX    264
 
-#ifndef REPLICA_ID
-#define REPLICA_ID 1
-#endif
-
-#define PROTO_LINE_MAX 128
-#define PROTO_CMD_MAX  1024
-
-// Storage hooks (provided by storage.c during integration, mocked in unit tests)
+/*
+ * Storage hooks (provided by Issam's storage.c, mocked in unit tests).
+ * MiniDB storage convention: 1 = success, 0 = failure.
+ */
 extern int storage_set(const char *key, int value);
 #ifdef MINIDB_HAS_DELETE
 extern int storage_delete(const char *key);
@@ -47,6 +50,8 @@ typedef struct {
     int       connected;
     int       id;
     uint64_t  last_seq;
+    char      state_file[PATH_BUF_MAX];
+    char      snap_file[PATH_BUF_MAX];
 #ifdef MINIDB_USE_NETWORK
     int       net_initialized;
     NetSocket sock;
@@ -55,9 +60,19 @@ typedef struct {
 
 static ReplicaState g_state = {0};
 
-// ============================================================================
-// INTERNAL HELPERS
-// ============================================================================
+/* ============================================================================
+ * INTERNAL HELPERS
+ * ========================================================================== */
+
+static int sync_file(FILE *fp) {
+    if (fflush(fp) != 0) return -1;
+#ifdef _WIN32
+    if (_commit(_fileno(fp)) != 0) return -1;
+#else
+    if (fsync(fileno(fp)) != 0) return -1;
+#endif
+    return 0;
+}
 
 static bool parse_u64_strict(const char *str, uint64_t *out) {
     if (!str || !isdigit((unsigned char)str[0])) return false;
@@ -87,15 +102,21 @@ static bool parse_int_strict(const char *str, int *out) {
 
 static bool is_valid_key(const char *key) {
     if (!key || key[0] == '\0') return false;
+    size_t len = 0;
     for (const char *p = key; *p != '\0'; p++) {
-        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        unsigned char c = (unsigned char)*p;
+        if (c <= 32 || c == 127) { /* Reject whitespace and control chars */
+            return false;
+        }
+        len++;
+        if (len > REPLICA_MAX_KEY_LEN) {
             return false;
         }
     }
     return true;
 }
 
-// Splits a line strictly on single ' ' delimiters; rejects leading/trailing/double spaces
+/* Splits strictly on single ' '; rejects leading/trailing/consecutive spaces */
 static int split_tokens(char *buf, char *tokens[], int max_tokens) {
     int count = 0;
     char *p = buf;
@@ -112,32 +133,60 @@ static int split_tokens(char *buf, char *tokens[], int max_tokens) {
         if (*p == '\0') break;
 
         *p++ = '\0';
-        if (*p == '\0' || *p == ' ') return -1; // Trailing or consecutive space
+        if (*p == '\0' || *p == ' ') return -1;
     }
     return count;
 }
 
-static int load_state_file(uint64_t *seq_out) {
-    FILE *fp = fopen(REPLICA_STATE_FILE, "rb");
+/* Loads a single uint64 sequence from disk; rejects corrupt or multi-line files */
+static int load_state_file(const char *path, uint64_t *seq_out) {
+    FILE *fp = fopen(path, "rb");
     if (!fp) {
         if (errno == ENOENT) {
-            *seq_out = 0;
+            *seq_out = 0; /* First startup */
             return 0;
         }
         return -1;
     }
 
     char buf[64];
-    if (!fgets(buf, sizeof(buf), fp)) {
-        fclose(fp);
-        return -1;
+    size_t pos = 0;
+    int ch;
+
+    while ((ch = fgetc(fp)) != EOF) {
+        if (ch == '\0') {
+            fclose(fp);
+            return -1;
+        }
+        if (ch == '\n') {
+            if (pos > 0 && buf[pos - 1] == '\r') {
+                pos--;
+            }
+            /* Reject any trailing data after the first line */
+            if (fgetc(fp) != EOF || ferror(fp)) {
+                fclose(fp);
+                return -1;
+            }
+            break;
+        }
+        if (pos > 0 && buf[pos - 1] == '\r') {
+            fclose(fp);
+            return -1;
+        }
+        if (pos + 1 >= sizeof(buf)) {
+            fclose(fp);
+            return -1;
+        }
+        buf[pos++] = (char)ch;
     }
+
+    bool read_err = (ferror(fp) != 0);
     fclose(fp);
 
-    size_t len = strlen(buf);
-    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
-        buf[--len] = '\0';
+    if (read_err || pos == 0 || buf[pos - 1] == '\r') {
+        return -1;
     }
+    buf[pos] = '\0';
 
     return parse_u64_strict(buf, seq_out) ? 0 : -1;
 }
@@ -184,6 +233,20 @@ static int send_error(uint64_t sequence) {
     return send_protocol_line(msg);
 }
 
+static int strip_eol_strict(char *buf) {
+    size_t len = strlen(buf);
+    if (len > 0 && buf[len - 1] == '\n') {
+        buf[--len] = '\0';
+    }
+    if (len > 0 && buf[len - 1] == '\r') {
+        buf[--len] = '\0';
+    }
+    if (strchr(buf, '\r') != NULL || strchr(buf, '\n') != NULL) {
+        return -1;
+    }
+    return 0;
+}
+
 #ifdef MINIDB_HAS_DELETE
 static int apply_delete_internal(uint64_t sequence, const char *key) {
     if (!g_state.initialized || sequence == 0 || !is_valid_key(key)) {
@@ -201,15 +264,17 @@ static int apply_delete_internal(uint64_t sequence, const char *key) {
         return REPLICA_GAP_DETECTED;
     }
 
-    if (storage_delete(key) != 0) {
+    /* MiniDB storage convention: 1 = success, 0 = failure */
+    if (storage_delete(key) != 1) {
         if (g_state.connected) send_error(sequence);
         return REPLICA_ERROR;
     }
 
     uint64_t prev_seq = g_state.last_seq;
     g_state.last_seq = sequence;
-    if (replica_save_state() != 0) {
+    if (replica_save_state() != REPLICA_OK) {
         g_state.last_seq = prev_seq;
+        if (g_state.connected) send_error(sequence);
         return REPLICA_ERROR;
     }
     if (g_state.connected && send_ack(sequence) != 0) return REPLICA_ERROR;
@@ -217,19 +282,42 @@ static int apply_delete_internal(uint64_t sequence, const char *key) {
 }
 #endif
 
-// ============================================================================
-// CORE REPLICA API
-// ============================================================================
+/* ============================================================================
+ * CORE REPLICA API
+ * ========================================================================== */
 
-int replica_init(void) {
+int replica_init(int replica_id) {
+    if (replica_id <= 0) {
+        return REPLICA_ERROR;
+    }
+    if (g_state.initialized) {
+        replica_close();
+    }
+
     memset(&g_state, 0, sizeof(g_state));
-    g_state.id = REPLICA_ID;
+    g_state.id = replica_id;
 #ifdef MINIDB_USE_NETWORK
     g_state.sock = REPLICA_INVALID_SOCK;
 #endif
 
+    int n1, n2;
+#ifdef REPLICA_STATE_FILE
+    n1 = snprintf(g_state.state_file, sizeof(g_state.state_file), "%s", REPLICA_STATE_FILE);
+#else
+    n1 = snprintf(g_state.state_file, sizeof(g_state.state_file), "replica_%d.state", replica_id);
+#endif
+#ifdef REPLICA_SNAPSHOT_FILE
+    n2 = snprintf(g_state.snap_file, sizeof(g_state.snap_file), "%s", REPLICA_SNAPSHOT_FILE);
+#else
+    n2 = snprintf(g_state.snap_file, sizeof(g_state.snap_file), "replica_%d.snap", replica_id);
+#endif
+    if (n1 < 0 || (size_t)n1 >= sizeof(g_state.state_file) ||
+        n2 < 0 || (size_t)n2 >= sizeof(g_state.snap_file)) {
+        return REPLICA_ERROR;
+    }
+
     uint64_t loaded_seq = 0;
-    if (load_state_file(&loaded_seq) != 0) {
+    if (load_state_file(g_state.state_file, &loaded_seq) != 0) {
         return REPLICA_ERROR;
     }
 
@@ -298,19 +386,25 @@ int replica_apply_set(uint64_t sequence, const char *key, int value) {
         return REPLICA_GAP_DETECTED;
     }
 
-    if (storage_set(key, value) != 0) {
+    /* MiniDB storage convention: 1 = success, 0 = failure */
+    if (storage_set(key, value) != 1) {
         if (g_state.connected) send_error(sequence);
         return REPLICA_ERROR;
     }
 
+    /* Persist sequence BEFORE sending ACK */
     uint64_t prev_seq = g_state.last_seq;
     g_state.last_seq = sequence;
 
-    if (replica_save_state() != 0) {
+    if (replica_save_state() != REPLICA_OK) {
         g_state.last_seq = prev_seq;
+        if (g_state.connected) send_error(sequence);
         return REPLICA_ERROR;
     }
-    if (g_state.connected && send_ack(sequence) != 0) return REPLICA_ERROR;
+
+    if (g_state.connected && send_ack(sequence) != 0) {
+        return REPLICA_ERROR;
+    }
     return REPLICA_OK;
 }
 
@@ -321,13 +415,16 @@ uint64_t replica_last_sequence(void) {
 int replica_save_state(void) {
     if (!g_state.initialized) return REPLICA_ERROR;
 
-    const char *tmp_path = REPLICA_STATE_FILE ".tmp";
+    char tmp_path[TMP_PATH_MAX];
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_state.state_file);
+    if (n < 0 || (size_t)n >= sizeof(tmp_path)) return REPLICA_ERROR;
+
     FILE *fp = fopen(tmp_path, "wb");
     if (!fp) return REPLICA_ERROR;
 
     int err = 0;
     if (fprintf(fp, "%" PRIu64 "\n", g_state.last_seq) < 0) err = 1;
-    if (fflush(fp) != 0) err = 1;
+    if (!err && sync_file(fp) != 0) err = 1;
     if (fclose(fp) != 0) err = 1;
 
     if (err) {
@@ -336,9 +433,9 @@ int replica_save_state(void) {
     }
 
 #ifdef _WIN32
-    remove(REPLICA_STATE_FILE);
+    remove(g_state.state_file);
 #endif
-    if (rename(tmp_path, REPLICA_STATE_FILE) != 0) {
+    if (rename(tmp_path, g_state.state_file) != 0) {
         remove(tmp_path);
         return REPLICA_ERROR;
     }
@@ -348,7 +445,7 @@ int replica_save_state(void) {
 void replica_close(void) {
     if (!g_state.initialized) return;
 
-    replica_save_state();
+    (void)replica_save_state();
 
 #ifdef MINIDB_USE_NETWORK
     if (g_state.connected) {
@@ -365,16 +462,16 @@ void replica_close(void) {
     g_state.initialized = 0;
 }
 
-// ============================================================================
-// SNAPSHOT RESYNCHRONIZATION & PROTOCOL DISPATCH
-// ============================================================================
+/* ============================================================================
+ * SNAPSHOT RESYNCHRONIZATION & PROTOCOL DISPATCH
+ * ========================================================================== */
 
 int replica_restore_snapshot(const char *filename) {
     if (!g_state.initialized || !filename || filename[0] == '\0') {
         return REPLICA_ERROR;
     }
 
-    // 1. Validate snapshot completely before touching live storage or last_seq
+    /* 1. Validate snapshot completely before touching live storage or last_seq */
     if (snapshot_validate(filename) != 0) {
         return REPLICA_ERROR;
     }
@@ -384,16 +481,16 @@ int replica_restore_snapshot(const char *filename) {
         return REPLICA_ERROR;
     }
 
-    // 2. Replace storage contents cleanly from the validated snapshot
+    /* 2. Replace storage contents safely (with rollback inside snapshot_restore) */
     if (snapshot_restore(filename) != 0) {
         return REPLICA_ERROR;
     }
 
-    // 3. Persist the snapshot sequence and confirm with ACK if connected
+    /* 3. Persist snapshot sequence BEFORE sending ACK */
     uint64_t prev_seq = g_state.last_seq;
     g_state.last_seq = snap_seq;
 
-    if (replica_save_state() != 0) {
+    if (replica_save_state() != REPLICA_OK) {
         g_state.last_seq = prev_seq;
         return REPLICA_ERROR;
     }
@@ -418,8 +515,9 @@ int replica_handle_command(const char *line) {
 
     char buf[PROTO_CMD_MAX];
     memcpy(buf, line, len + 1);
-    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
-        buf[--len] = '\0';
+    if (strip_eol_strict(buf) != 0) {
+        if (g_state.connected) send_error(0);
+        return REPLICA_ERROR;
     }
 
     char *tokens[4];
@@ -429,30 +527,36 @@ int replica_handle_command(const char *line) {
         return REPLICA_ERROR;
     }
 
-    // PING -> PONG
+    /* PING -> PONG */
     if (strcmp(tokens[0], "PING") == 0 && ntok == 1) {
         if (g_state.connected && send_pong() != 0) return REPLICA_ERROR;
         return REPLICA_OK;
     }
 
-    // SET <seq> <key> <value>
+    /* SET <seq> <key> <value> */
     if (strcmp(tokens[0], "SET") == 0 && ntok == 4) {
         uint64_t seq = 0;
-        int val = 0;
-        if (!parse_u64_strict(tokens[1], &seq) ||
-            !is_valid_key(tokens[2]) ||
-            !parse_int_strict(tokens[3], &val)) {
+        if (!parse_u64_strict(tokens[1], &seq) || seq == 0) {
             if (g_state.connected) send_error(0);
+            return REPLICA_ERROR;
+        }
+        int val = 0;
+        if (!is_valid_key(tokens[2]) || !parse_int_strict(tokens[3], &val)) {
+            if (g_state.connected) send_error(seq);
             return REPLICA_ERROR;
         }
         return replica_apply_set(seq, tokens[2], val);
     }
 
-    // DELETE <seq> <key>
+    /* DELETE <seq> <key> */
     if (strcmp(tokens[0], "DELETE") == 0 && ntok == 3) {
         uint64_t seq = 0;
-        if (!parse_u64_strict(tokens[1], &seq) || !is_valid_key(tokens[2])) {
+        if (!parse_u64_strict(tokens[1], &seq) || seq == 0) {
             if (g_state.connected) send_error(0);
+            return REPLICA_ERROR;
+        }
+        if (!is_valid_key(tokens[2])) {
+            if (g_state.connected) send_error(seq);
             return REPLICA_ERROR;
         }
 #ifdef MINIDB_HAS_DELETE
@@ -469,9 +573,20 @@ int replica_handle_command(const char *line) {
 
 #ifdef MINIDB_USE_NETWORK
 
-// Streams exact byte count from the TCP socket into REPLICA_SNAPSHOT_FILE
+/* Streams exact byte count from TCP socket into g_state.snap_file */
 static int receive_snapshot_stream(uint64_t expected_seq, uint64_t expected_bytes) {
-    const char *tmp_path = REPLICA_SNAPSHOT_FILE ".tmp";
+    if (expected_bytes == 0 || expected_bytes > REPLICA_MAX_SNAPSHOT_BYTES) {
+        send_error(expected_seq);
+        return REPLICA_ERROR;
+    }
+
+    char tmp_path[TMP_PATH_MAX];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_state.snap_file);
+    if (tn < 0 || (size_t)tn >= sizeof(tmp_path)) {
+        send_error(expected_seq);
+        return REPLICA_ERROR;
+    }
+
     FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
         send_error(expected_seq);
@@ -506,13 +621,13 @@ static int receive_snapshot_stream(uint64_t expected_seq, uint64_t expected_byte
         remaining -= (uint64_t)n;
     }
 
-    if (fflush(fp) != 0 || fclose(fp) != 0) {
+    if (sync_file(fp) != 0 || fclose(fp) != 0) {
         remove(tmp_path);
         send_error(expected_seq);
         return REPLICA_ERROR;
     }
 
-    // Confirm trailing "SNAPSHOT_END <expected_seq>" line
+    /* Confirm trailing "SNAPSHOT_END <expected_seq>" line */
     char end_line[PROTO_LINE_MAX];
     if (network_receive_line(g_state.sock, end_line, sizeof(end_line)) <= 0) {
         remove(tmp_path);
@@ -522,9 +637,10 @@ static int receive_snapshot_stream(uint64_t expected_seq, uint64_t expected_byte
         return REPLICA_ERROR;
     }
 
-    size_t elen = strlen(end_line);
-    while (elen > 0 && (end_line[elen - 1] == '\n' || end_line[elen - 1] == '\r')) {
-        end_line[--elen] = '\0';
+    if (strip_eol_strict(end_line) != 0) {
+        remove(tmp_path);
+        send_error(expected_seq);
+        return REPLICA_ERROR;
     }
 
     char *tokens[3];
@@ -538,7 +654,7 @@ static int receive_snapshot_stream(uint64_t expected_seq, uint64_t expected_byte
         return REPLICA_ERROR;
     }
 
-    // Verify file content and sequence header match SNAPSHOT_BEGIN
+    /* Verify integrity and matching SEQUENCE header */
     uint64_t file_seq = 0;
     if (snapshot_validate(tmp_path) != 0 ||
         snapshot_get_sequence(tmp_path, &file_seq) != 0 ||
@@ -549,15 +665,15 @@ static int receive_snapshot_stream(uint64_t expected_seq, uint64_t expected_byte
     }
 
 #ifdef _WIN32
-    remove(REPLICA_SNAPSHOT_FILE);
+    remove(g_state.snap_file);
 #endif
-    if (rename(tmp_path, REPLICA_SNAPSHOT_FILE) != 0) {
+    if (rename(tmp_path, g_state.snap_file) != 0) {
         remove(tmp_path);
         send_error(expected_seq);
         return REPLICA_ERROR;
     }
 
-    if (replica_restore_snapshot(REPLICA_SNAPSHOT_FILE) != REPLICA_OK) {
+    if (replica_restore_snapshot(g_state.snap_file) != REPLICA_OK) {
         send_error(expected_seq);
         return REPLICA_ERROR;
     }
@@ -570,7 +686,6 @@ int replica_process_next_message(void) {
     }
 
     char line[PROTO_CMD_MAX];
-    // Assumes network_receive_line returns > 0 on a line received, <= 0 on EOF/error
     if (network_receive_line(g_state.sock, line, sizeof(line)) <= 0) {
         network_close(g_state.sock);
         g_state.sock = REPLICA_INVALID_SOCK;
@@ -578,7 +693,6 @@ int replica_process_next_message(void) {
         return REPLICA_ERROR;
     }
 
-    // Check for SNAPSHOT_BEGIN <seq> <byte_count> before delegating text commands
     char copy[PROTO_CMD_MAX];
     size_t len = strlen(line);
     if (len >= sizeof(copy)) {
@@ -586,16 +700,21 @@ int replica_process_next_message(void) {
         return REPLICA_ERROR;
     }
     memcpy(copy, line, len + 1);
-    while (len > 0 && (copy[len - 1] == '\n' || copy[len - 1] == '\r')) {
-        copy[--len] = '\0';
+    if (strip_eol_strict(copy) != 0) {
+        send_error(0);
+        return REPLICA_ERROR;
     }
 
     char *tokens[4];
     int ntok = split_tokens(copy, tokens, 4);
     if (ntok == 3 && strcmp(tokens[0], "SNAPSHOT_BEGIN") == 0) {
         uint64_t seq = 0, byte_count = 0;
-        if (!parse_u64_strict(tokens[1], &seq) || !parse_u64_strict(tokens[2], &byte_count)) {
+        if (!parse_u64_strict(tokens[1], &seq)) {
             send_error(0);
+            return REPLICA_ERROR;
+        }
+        if (!parse_u64_strict(tokens[2], &byte_count)) {
+            send_error(seq);
             return REPLICA_ERROR;
         }
         return receive_snapshot_stream(seq, byte_count);
