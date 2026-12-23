@@ -5,6 +5,11 @@
 # Données locales de la base de données
 data/data.log
 data/sstables/*
+data/*.tmp
+data/*.btree
 
 # Journal local du LSM-Tree
 data/lsm.wal
+
+# Conserver le dossier data
+!data/.gitkeep
