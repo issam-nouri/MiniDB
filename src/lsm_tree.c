@@ -738,6 +738,10 @@ static int lsm_merge_sstable(LSMTree *merged, unsigned int id)
     char extra;
     int success = 1;
 
+        /* Variables de validation de la SSTable */
+    char previous[LSM_KEY_SIZE];
+    int has_key = 0;
+
     /* Lire la SSTable ligne par ligne */
     while (fgets(line, sizeof(line), file) != NULL)
     {
@@ -750,6 +754,18 @@ static int lsm_merge_sstable(LSMTree *merged, unsigned int id)
             success = 0;
             break;
         }
+
+                /* Verifier l'ordre strictement croissant des cles */
+        if (has_key && strcmp(previous, key) >= 0)
+        {
+            fprintf(stderr, "Erreur ordre ou doublon SSTable : %s\n", path);
+            success = 0;
+            break;
+        }
+
+        /* Memoriser la cle actuelle pour la prochaine iteration */
+        strcpy(previous, key);
+        has_key = 1;
 
             /* Traiter les suppressions */
         if (strcmp(text_value, "TOMBSTONE") == 0)
@@ -787,6 +803,12 @@ static int lsm_merge_sstable(LSMTree *merged, unsigned int id)
                 break;
             }
         }
+    }
+        /* Refuser une SSTable vide */
+    if (!has_key)
+    {
+        fprintf(stderr, "Erreur SSTable vide : %s\n", path);
+        success = 0;
     }
         /* Verifier les erreurs de lecture */
     if (ferror(file))

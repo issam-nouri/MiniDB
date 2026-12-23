@@ -543,6 +543,224 @@ static void test_corrupted_sstable(void)
     printf("TC09 - SSTable corrompue : PASSED\n");
 }
 
+/* TC10 : Refuser une SSTable vide */
+static void test_empty_sstable(void)
+{
+    /* Arrange */
+    setup_test_env();
+
+    LSMTree tree;
+    struct stat info;
+
+    assert(lsm_tree_init(&tree));
+
+    /* Premiere SSTable valide */
+    assert(lsm_tree_set(&tree, "Hajar", 10));
+    assert(lsm_tree_flush(&tree));
+
+    /* Deuxieme SSTable valide */
+    assert(lsm_tree_set(&tree, "Zaynab", 20));
+    assert(lsm_tree_flush(&tree));
+
+    assert(count_sstables() == 2);
+
+    /* Simuler une SSTable vide */
+    FILE *file = fopen("data/sstables/sst_000002.sst", "w");
+
+    assert(file != NULL);
+    assert(fclose(file) == 0);
+
+    /* Verifier que le fichier est bien vide */
+    assert(stat("data/sstables/sst_000002.sst", &info) == 0);
+    assert(info.st_size == 0);
+
+    /* Act */
+    int result = lsm_tree_compact(&tree);
+
+    /* Assert : la compaction doit echouer */
+    assert(result == 0);
+
+    /* Les deux SSTables doivent rester presentes */
+    assert(count_sstables() == 2);
+
+    /* Verifier le contenu de la premiere SSTable */
+    file = fopen("data/sstables/sst_000001.sst", "r");
+    assert(file != NULL);
+
+    char line[256];
+
+    assert(fgets(line, sizeof(line), file) != NULL);
+    assert(strcmp(line, "Hajar 10\n") == 0);
+    assert(fgetc(file) == EOF);
+    assert(!ferror(file));
+    assert(fclose(file) == 0);
+
+    /* La deuxieme SSTable doit rester vide */
+    assert(stat("data/sstables/sst_000002.sst", &info) == 0);
+    assert(info.st_size == 0);
+
+    /* Aucune nouvelle SSTable ne doit etre creee */
+    assert(stat("data/sstables/sst_000003.sst", &info) == -1);
+    assert(errno == ENOENT);
+
+    /* Cleanup */
+    lsm_tree_close(&tree);
+    teardown_test_env();
+
+    printf("TC10 - SSTable vide : PASSED\n");
+}
+
+/* TC11 : Refuser les cles dupliquees dans une meme SSTable */
+static void test_duplicate_key_in_sstable(void)
+{
+    /* Arrange */
+    setup_test_env();
+
+    LSMTree tree;
+    struct stat info;
+
+    assert(lsm_tree_init(&tree));
+
+    /* Premiere SSTable valide */
+    assert(lsm_tree_set(&tree, "Hajar", 10));
+    assert(lsm_tree_flush(&tree));
+
+    /* Deuxieme SSTable valide */
+    assert(lsm_tree_set(&tree, "Nabila", 90));
+    assert(lsm_tree_flush(&tree));
+
+    assert(count_sstables() == 2);
+
+    /* Simuler une SSTable contenant une cle dupliquee */
+    FILE *file = fopen("data/sstables/sst_000002.sst", "w");
+
+    assert(file != NULL);
+    assert(fprintf(file, "Nabila TOMBSTONE\nNabila 90\n") > 0);
+    assert(fclose(file) == 0);
+
+    /* Act */
+    int result = lsm_tree_compact(&tree);
+
+    /* Assert : la compaction doit echouer */
+    assert(result == 0);
+
+    /* Les deux SSTables doivent rester presentes */
+    assert(count_sstables() == 2);
+
+    char line[256];
+
+    /* Verifier le contenu de la premiere SSTable */
+    file = fopen("data/sstables/sst_000001.sst", "r");
+
+    assert(file != NULL);
+    assert(fgets(line, sizeof(line), file) != NULL);
+    assert(strcmp(line, "Hajar 10\n") == 0);
+    assert(fgetc(file) == EOF);
+    assert(!ferror(file));
+    assert(fclose(file) == 0);
+
+    /* Verifier le contenu de la deuxieme SSTable */
+    file = fopen("data/sstables/sst_000002.sst", "r");
+
+    assert(file != NULL);
+
+    assert(fgets(line, sizeof(line), file) != NULL);
+    assert(strcmp(line, "Nabila TOMBSTONE\n") == 0);
+
+    assert(fgets(line, sizeof(line), file) != NULL);
+    assert(strcmp(line, "Nabila 90\n") == 0);
+
+    assert(fgetc(file) == EOF);
+    assert(!ferror(file));
+    assert(fclose(file) == 0);
+
+    /* Aucune nouvelle SSTable ne doit etre creee */
+    assert(stat("data/sstables/sst_000003.sst", &info) == -1);
+    assert(errno == ENOENT);
+
+    /* Cleanup */
+    lsm_tree_close(&tree);
+    teardown_test_env();
+
+    printf("TC11 - Cle dupliquee dans une SSTable : PASSED\n");
+}
+
+/* TC12 : Refuser une SSTable avec des cles mal ordonnees */
+static void test_unsorted_sstable(void)
+{
+    /* Arrange */
+    setup_test_env();
+
+    LSMTree tree;
+    struct stat info;
+
+    assert(lsm_tree_init(&tree));
+
+    /* Premiere SSTable valide */
+    assert(lsm_tree_set(&tree, "Hajar", 10));
+    assert(lsm_tree_flush(&tree));
+
+    /* Deuxieme SSTable valide */
+    assert(lsm_tree_set(&tree, "Zaynab", 10));
+    assert(lsm_tree_flush(&tree));
+
+    assert(count_sstables() == 2);
+
+    /* Simuler une SSTable avec un ordre incorrect */
+    FILE *file = fopen("data/sstables/sst_000002.sst", "w");
+
+    assert(file != NULL);
+    assert(fprintf(file, "Zaynab 10\nAli 20\n") > 0);
+    assert(fclose(file) == 0);
+
+    /* Act */
+    int result = lsm_tree_compact(&tree);
+
+    /* Assert : la compaction doit echouer */
+    assert(result == 0);
+
+    /* Les deux SSTables doivent rester presentes */
+    assert(count_sstables() == 2);
+
+    char line[256];
+
+    /* Verifier le contenu de la premiere SSTable */
+    file = fopen("data/sstables/sst_000001.sst", "r");
+
+    assert(file != NULL);
+    assert(fgets(line, sizeof(line), file) != NULL);
+    assert(strcmp(line, "Hajar 10\n") == 0);
+    assert(fgetc(file) == EOF);
+    assert(!ferror(file));
+    assert(fclose(file) == 0);
+
+    /* Verifier le contenu de la deuxieme SSTable */
+    file = fopen("data/sstables/sst_000002.sst", "r");
+
+    assert(file != NULL);
+
+    assert(fgets(line, sizeof(line), file) != NULL);
+    assert(strcmp(line, "Zaynab 10\n") == 0);
+
+    assert(fgets(line, sizeof(line), file) != NULL);
+    assert(strcmp(line, "Ali 20\n") == 0);
+
+    assert(fgetc(file) == EOF);
+    assert(!ferror(file));
+    assert(fclose(file) == 0);
+
+    /* Aucune nouvelle SSTable ne doit etre creee */
+    assert(stat("data/sstables/sst_000003.sst", &info) == -1);
+    assert(errno == ENOENT);
+
+    /* Cleanup */
+    lsm_tree_close(&tree);
+    teardown_test_env();
+
+    printf("TC12 - Ordre incorrect des cles : PASSED\n");
+}
+
+
 /* Execution des tests de compaction */
 int main(void)
 {
@@ -560,9 +778,14 @@ int main(void)
     test_memtable_wal();
     test_corrupted_sstable();
 
+    /* Nouveaux tests de validation des SSTables */
+    test_empty_sstable();
+    test_duplicate_key_in_sstable();
+    test_unsorted_sstable();
+
     printf("\n========================================\n");
     printf("Tous les tests de compaction sont passes.\n");
-    printf("9/9 tests PASSED\n");
+    printf("12/12 tests PASSED\n");
     printf("========================================\n");
 
     return 0;
