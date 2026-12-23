@@ -7,9 +7,11 @@
 #include <limits.h>
 
 static int lsm_wal_recover(LSMTree *tree);
+static int lsm_maybe_compact(LSMTree *tree);
 
 /* Enregistrer une operation SET dans le WAL */
-static int lsm_wal_append_set(const char *key, int value){
+static int lsm_wal_append_set(const char *key, int value)
+{
     FILE *file = fopen(LSM_WAL_PATH, "a");
 
     if (file == NULL)
@@ -54,7 +56,8 @@ static int lsm_wal_append_delete(const char *key)
  * write_wal = 1 : enregistrer dans le WAL
  * write_wal = 0 : recovery, ne pas reecrire le WAL
  */
-static int lsm_apply_set(LSMTree *tree, const char *key, int value, int write_wal){
+static int lsm_apply_set(LSMTree *tree, const char *key, int value, int write_wal)
+{
     if (tree == NULL || key == NULL)
         return 0;
 
@@ -107,7 +110,6 @@ int lsm_tree_init(LSMTree *tree)
 
     return 1;
 }
-
 
 /*
  * WAL Recovery : reconstruire la MemTable a partir des operations enregistrees.
@@ -178,7 +180,6 @@ static int lsm_wal_recover(LSMTree *tree)
 
     return success;
 }
-
 
 /* ajouter une cle et verifier la taille de la memtable */
 int lsm_tree_set(LSMTree *tree, const char *key, int value)
@@ -322,7 +323,8 @@ static int lsm_sstable_get(const char *key, int *value)
                     errno = 0;
                     long number = strtol(text_value, &end, 10);
 
-                    if (errno == ERANGE || *end != '\0' || number < INT_MIN || number > INT_MAX){
+                    if (errno == ERANGE || *end != '\0' || number < INT_MIN || number > INT_MAX)
+                    {
                         file_error = 1;
                         break;
                     }
@@ -363,7 +365,7 @@ static int lsm_sstable_get(const char *key, int *value)
         return 0;
 
     if (found && !newest_deleted)
-    *value = newest_value;
+        *value = newest_value;
 
     return found && !newest_deleted;
 }
@@ -372,7 +374,8 @@ static int lsm_sstable_get(const char *key, int *value)
  * GET : chercher d'abord dans la MemTable B-Tree ram,
  * puis dans les SSTables si la cle est absente
  */
-int lsm_tree_get(const LSMTree *tree, const char *key, int *value){
+int lsm_tree_get(const LSMTree *tree, const char *key, int *value)
+{
     if (tree == NULL || key == NULL || value == NULL)
         return 0;
 
@@ -404,7 +407,6 @@ void lsm_tree_close(LSMTree *tree)
     btree_ram_free(&tree->memtable);
 }
 
-
 /* ecrire une cle dans la sstable */
 static int lsm_write_entry(const char *key, int value, int deleted, void *context)
 {
@@ -415,6 +417,55 @@ static int lsm_write_entry(const char *key, int value, int deleted, void *contex
 
     return fprintf(file, "%s %d\n", key, value) >= 0;
 }
+/* Calculer le prochain identifiant SSTable */
+static unsigned int lsm_next_sstable_id(void)
+{
+    DIR *dir = opendir(LSM_SSTABLE_DIR);
+
+    if (dir == NULL)
+        return 0;
+
+    unsigned int max_id = 0;
+
+    /* Parcourir le dossier des SSTables */
+    for (;;)
+    {
+        errno = 0;
+
+        struct dirent *entry = readdir(dir);
+
+        if (entry == NULL)
+            break;
+
+        const char *name = entry->d_name;
+
+        /* Verifier le format sst_XXXXXX.sst */
+        if (strlen(name) != 14 ||
+            strncmp(name, "sst_", 4) != 0 ||
+            strspn(name + 4, "0123456789") != 6 ||
+            strcmp(name + 10, ".sst") != 0)
+            continue;
+
+        /* Extraire l'identifiant du fichier */
+        unsigned int id =
+            (unsigned int)strtoul(name + 4, NULL, 10);
+
+        /* Conserver le plus grand identifiant */
+        if (id > max_id)
+            max_id = id;
+    }
+
+    int read_error = errno;
+
+    /* Fermer le dossier et verifier les erreurs */
+    if (closedir(dir) != 0 ||
+        read_error != 0 ||
+        max_id >= 999999)
+        return 0;
+
+    return max_id + 1;
+}
+
 
 /*
  * Ecrire la MemTable triee dans une nouvelle SSTable.
@@ -428,8 +479,14 @@ int lsm_tree_write_sstable(const LSMTree *tree)
         return 0;
     }
 
-    /* Trouver un nom de fichier disponible */
-    for (unsigned int id = 1; id <= 999999; ++id)
+    /* Calculer le prochain identifiant SSTable */
+    unsigned int next_id = lsm_next_sstable_id();
+
+    if (next_id == 0)
+        return 0;
+
+    /* Creer une nouvelle SSTable */
+    for (unsigned int id = next_id; id <= 999999; ++id)
     {
         char final_path[160];
         char temp_path[160];
@@ -479,10 +536,10 @@ int lsm_tree_write_sstable(const LSMTree *tree)
 
         int success = 1;
         /* Parcourir le B-Tree RAM dans l'ordre des cles */
-        if (!btree_ram_foreach(&tree->memtable, lsm_write_entry, file)){
+        if (!btree_ram_foreach(&tree->memtable, lsm_write_entry, file))
+        {
             success = 0;
         }
-
 
         if (fclose(file) == EOF)
         {
@@ -509,7 +566,6 @@ int lsm_tree_write_sstable(const LSMTree *tree)
 
     return 0;
 }
-
 
 /* Ecrire la MemTable sur disque et vider le WAL */
 int lsm_tree_flush(LSMTree *tree)
@@ -538,6 +594,352 @@ int lsm_tree_flush(LSMTree *tree)
 
     /* 3. Liberer la MemTable */
     btree_ram_free(&tree->memtable);
+
+    /* 4. Verifier la compaction automatique */
+    if (!lsm_maybe_compact(tree))
+    {
+        fprintf(stderr,
+                "Avertissement : echec compaction automatique\n");
+    }
+
+    return 1;
+}
+
+/* Recuperer les identifiants des SSTables */
+static int lsm_collect_sstable_ids(unsigned int **ids,
+                                   size_t *count)
+{
+    if (ids == NULL || count == NULL)
+        return 0;
+
+    *ids = NULL;
+    *count = 0;
+
+    DIR *dir = opendir(LSM_SSTABLE_DIR);
+
+    if (dir == NULL)
+        return 0;
+
+    size_t capacity = 0;
+    int success = 1;
+
+    /* Parcourir les fichiers SSTables */
+    for (;;)
+    {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+
+        if (entry == NULL)
+        {
+            if (errno != 0)
+                success = 0;
+
+            break;
+        }
+
+        const char *name = entry->d_name;
+
+        /* Verifier le format du fichier */
+        if (strlen(name) != 14 ||
+            strncmp(name, "sst_", 4) != 0 ||
+            strspn(name + 4, "0123456789") != 6 ||
+            strcmp(name + 10, ".sst") != 0)
+            continue;
+
+        /* Extraire l'identifiant */
+        unsigned int id =
+            (unsigned int)strtoul(name + 4, NULL, 10);
+
+        if (id == 0)
+            continue;
+
+                    /* Agrandir le tableau si necessaire */
+        if (*count == capacity)
+        {
+            size_t new_capacity =
+                (capacity == 0) ? 4 : capacity * 2;
+
+            unsigned int *temp =
+                realloc(*ids, new_capacity * sizeof(unsigned int));
+
+            if (temp == NULL)
+            {
+                success = 0;
+                break;
+            }
+
+            *ids = temp;
+            capacity = new_capacity;
+        }
+
+        /* Ajouter l'identifiant au tableau */
+        (*ids)[*count] = id;
+        (*count)++;
+    }
+
+    if (closedir(dir) != 0)
+        success = 0;
+
+    /* Liberer la memoire en cas d'erreur */
+    if (!success)
+    {
+        free(*ids);
+        *ids = NULL;
+        *count = 0;
+
+        return 0;
+    }
+
+    return 1;
+}
+/* Comparer deux identifiants SSTables */
+static int lsm_compare_ids(const void *a, const void *b)
+{
+    unsigned int id1 = *(const unsigned int *)a;
+    unsigned int id2 = *(const unsigned int *)b;
+
+    if (id1 < id2)
+        return -1;
+
+    if (id1 > id2)
+        return 1;
+
+    return 0;
+}
+
+/* Lire une SSTable et fusionner son contenu */
+static int lsm_merge_sstable(LSMTree *merged, unsigned int id)
+{
+    if (merged == NULL || id == 0)
+        return 0;
+
+    /* Construire le chemin de la SSTable */
+    char path[160];
+
+    int n = snprintf(path, sizeof(path),
+                     "%s/sst_%06u.sst",
+                     LSM_SSTABLE_DIR, id);
+
+    if (n < 0 || n >= (int)sizeof(path))
+        return 0;
+
+    /* Ouvrir la SSTable en lecture */
+    FILE *file = fopen(path, "r");
+
+    if (file == NULL)
+    {
+        perror("Erreur ouverture SSTable");
+        return 0;
+    }
+        /* Variables de lecture */
+    char line[256];
+    char key[LSM_KEY_SIZE];
+    char text_value[50];
+    char extra;
+    int success = 1;
+
+        /* Variables de validation de la SSTable */
+    char previous[LSM_KEY_SIZE];
+    int has_key = 0;
+
+    /* Lire la SSTable ligne par ligne */
+    while (fgets(line, sizeof(line), file) != NULL)
+    {
+        /* Verifier le format de la ligne */
+        if (strchr(line, '\n') == NULL ||
+            sscanf(line, "%49s%*[ \t]%49s %c",
+                   key, text_value, &extra) != 2)
+        {
+            fprintf(stderr, "Erreur format SSTable : %s\n", path);
+            success = 0;
+            break;
+        }
+
+                /* Verifier l'ordre strictement croissant des cles */
+        if (has_key && strcmp(previous, key) >= 0)
+        {
+            fprintf(stderr, "Erreur ordre ou doublon SSTable : %s\n", path);
+            success = 0;
+            break;
+        }
+
+        /* Memoriser la cle actuelle pour la prochaine iteration */
+        strcpy(previous, key);
+        has_key = 1;
+
+            /* Traiter les suppressions */
+        if (strcmp(text_value, "TOMBSTONE") == 0)
+        {
+            if (!btree_ram_delete(&merged->memtable, key))
+            {
+                success = 0;
+                break;
+            }
+        }
+        else
+        {
+            /* Convertir la valeur en entier */
+            char *end;
+            errno = 0;
+
+            long value = strtol(text_value, &end, 10);
+
+            /* Verifier la conversion */
+            if (errno == ERANGE ||
+                end == text_value ||
+                *end != '\0' ||
+                value < INT_MIN ||
+                value > INT_MAX)
+            {
+                success = 0;
+                break;
+            }
+
+            /* Inserer ou mettre a jour la valeur */
+            if (!btree_ram_set(&merged->memtable,
+                               key, (int)value))
+            {
+                success = 0;
+                break;
+            }
+        }
+    }
+        /* Refuser une SSTable vide */
+    if (!has_key)
+    {
+        fprintf(stderr, "Erreur SSTable vide : %s\n", path);
+        success = 0;
+    }
+        /* Verifier les erreurs de lecture */
+    if (ferror(file))
+    {
+        fprintf(stderr, "Erreur lecture SSTable : %s\n", path);
+        success = 0;
+    }
+
+    /* Fermer le fichier */
+    if (fclose(file) == EOF)
+    {
+        perror("Erreur fermeture SSTable");
+        success = 0;
+    }
+
+    return success;
+}
+
+/* Compaction manuelle des SSTables */
+int lsm_tree_compact(LSMTree *tree)
+{
+    if (tree == NULL)
+        return 0;
+
+    unsigned int *ids = NULL;
+    size_t count = 0;
+
+    /* Recuperer les identifiants des SSTables */
+    if (!lsm_collect_sstable_ids(&ids, &count))
+        return 0;
+
+    /* Aucune compaction necessaire */
+    if (count < 2)
+    {
+        free(ids);
+        return 1;
+    }
+
+    /* Trier les identifiants par ordre croissant */
+    qsort(ids, count, sizeof(unsigned int), lsm_compare_ids);
+
+    /* Creer un LSM temporaire pour la fusion */
+    LSMTree merged = {0};
+
+    /* Initialiser le B-Tree RAM temporaire */
+    btree_ram_init(&merged.memtable);
+
+    /* Fusionner les SSTables de la plus ancienne
+       a la plus recente */
+    int success = 1;
+
+    for (size_t i = 0; i < count; i++)
+    {
+        if (!lsm_merge_sstable(&merged, ids[i]))
+        {
+            fprintf(stderr,
+                    "Erreur fusion SSTable %u\n", ids[i]);
+
+            success = 0;
+            break;
+        }
+    }
+
+       /* Ecrire la SSTable fusionnee sur disque */
+    if (success)
+    {
+        if (!lsm_tree_write_sstable(&merged))
+        {
+            fprintf(stderr,
+                    "Erreur ecriture SSTable fusionnee\n");
+
+            success = 0;
+        }
+    }
+
+      /* Supprimer les anciennes SSTables
+       uniquement apres une fusion reussie */
+    if (success)
+    {
+        for (size_t i = 0; i < count; i++)
+        {
+            char path[160];
+
+            /* Construire le chemin de l'ancienne SSTable */
+            int n = snprintf(path, sizeof(path),
+                             "%s/sst_%06u.sst",
+                             LSM_SSTABLE_DIR, ids[i]);
+
+            if (n < 0 || n >= (int)sizeof(path))
+            {
+                success = 0;
+                break;
+            }
+
+            /* Supprimer l'ancien fichier */
+            if (remove(path) != 0)
+            {
+                perror("Erreur suppression SSTable");
+                success = 0;
+                break;
+            }
+        }
+    }
+
+    /* Liberer le B-Tree temporaire */
+    btree_ram_free(&merged.memtable);
+
+    free(ids);
+    return success;
+}
+
+/* Verifier si une compaction automatique est necessaire */
+static int lsm_maybe_compact(LSMTree *tree)
+{
+    if (tree == NULL)
+        return 0;
+
+    unsigned int *ids = NULL;
+    size_t count = 0;
+
+    /* Recuperer le nombre de SSTables */
+    if (!lsm_collect_sstable_ids(&ids, &count))
+        return 0;
+
+    free(ids);
+
+    /* Verifier le seuil de compaction */
+    if (count >= LSM_COMPACTION_THRESHOLD)
+    {
+        return lsm_tree_compact(tree);
+    }
 
     return 1;
 }

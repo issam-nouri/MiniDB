@@ -4,18 +4,47 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef _WIN32
+#include <direct.h>
+#endif
+
 int main(void)
 {
-    /* creer un dossier pour les tests */
+    /* Creer un dossier isole pour les tests */
+#ifdef _WIN32
+    char dir[100];
+    int i = 0;
+
+    while (1)
+    {
+        snprintf(dir, sizeof(dir), "test_lsm_delete_%d", i++);
+
+        if (_mkdir(dir) == 0)
+            break;
+
+        if (errno != EEXIST)
+        {
+            perror("Erreur creation dossier de test");
+            return 1;
+        }
+    }
+
+    assert(_chdir(dir) == 0);
+    assert(_mkdir("data") == 0);
+    assert(_mkdir("data/sstables") == 0);
+
+#else
     char dir[] = "/tmp/minidb-delete-XXXXXX";
 
     assert(mkdtemp(dir) != NULL);
     assert(chdir(dir) == 0);
     assert(mkdir("data", 0700) == 0);
     assert(mkdir("data/sstables", 0700) == 0);
+#endif
 
     LSMTree tree;
     int value;

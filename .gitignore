@@ -8,3 +8,12 @@ data/sstables/*
 
 # Journal local du LSM-Tree
 data/lsm.wal
+
+
+# Dossiers temporaires des tests LSM Tree
+/test_compaction_*/
+/test_auto_compaction_*/
+/test_sstable_id_*/
+/test_lsm_tree_*/
+/test_lsm_delete_*/
+/test_lsm_auto_flush_*/
