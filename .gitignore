@@ -17,3 +17,12 @@ data/lsm.wal
 /test_lsm_tree_*/
 /test_lsm_delete_*/
 /test_lsm_auto_flush_*/
+
+# LSM foreach test directories
+/test_foreach_*/
+
+# LSM recovery test directories
+/test_recovery_*/
+
+# LSM load test directories
+/test_load_10000_*/

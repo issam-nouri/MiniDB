@@ -942,4 +942,116 @@ static int lsm_maybe_compact(LSMTree *tree)
     }
 
     return 1;
+
+}
+
+    /* =========================================================
+   Parcours des donnees visibles pour les snapshots
+   ========================================================= */
+
+/* Contexte du callback d'export */
+typedef struct
+{
+    int (*visit)(const char *key, int value, void *context);
+    void *context;
+} LSMVisitContext;
+
+
+/* Copier les entrees de la MemTable dans le B-Tree temporaire */
+static int lsm_copy_memtable_entry(
+    const char *key,
+    int value,
+    int deleted,
+    void *context)
+{
+    BTreeRam *merged = context;
+
+    if (merged == NULL || key == NULL)
+        return 0;
+
+    /* Appliquer les suppressions les plus recentes */
+    if (deleted)
+        return btree_ram_delete(merged, key);
+
+    /* Inserer ou mettre a jour la valeur */
+    return btree_ram_set(merged, key, value);
+}
+
+
+/* Transmettre uniquement les entrees visibles */
+static int lsm_visit_visible_entry(
+    const char *key,
+    int value,
+    int deleted,
+    void *context)
+{
+    LSMVisitContext *ctx = context;
+
+    if (ctx == NULL || ctx->visit == NULL || key == NULL)
+        return 0;
+
+    /* Ignorer les cles supprimees */
+    if (deleted)
+        return 1;
+
+    /* Appeler la fonction fournie par l'utilisateur */
+    return ctx->visit(key, value, ctx->context);
+}
+
+/* Parcourir toutes les donnees visibles du LSM-tree */
+int lsm_tree_foreach(
+    const LSMTree *tree,
+    int (*visit)(const char *key, int value, void *context),
+    void *context)
+{
+    /* Verifier les parametres */
+    if (tree == NULL || visit == NULL)
+        return 0;
+
+    unsigned int *ids = NULL;
+    size_t count = 0;
+
+    /* Recuperer les identifiants des SSTables */
+    if (!lsm_collect_sstable_ids(&ids, &count))
+        return 0;
+
+    /* Trier les SSTables de la plus ancienne
+       a la plus recente */
+    if (count > 1)
+        qsort(ids, count, sizeof(*ids), lsm_compare_ids);
+
+    /* Initialiser un LSM temporaire */
+    LSMTree merged = {0};
+    btree_ram_init(&merged.memtable);
+
+    /* Preparer le contexte du callback */
+    LSMVisitContext ctx = {visit, context};
+
+    int success = 0;
+
+    /* Fusionner logiquement les SSTables */
+    for (size_t i = 0; i < count; i++)
+    {
+        if (!lsm_merge_sstable(&merged, ids[i]))
+            goto cleanup;
+    }
+
+    /* Appliquer les modifications les plus recentes
+       presentes dans la MemTable */
+    if (!btree_ram_foreach(&tree->memtable,
+                           lsm_copy_memtable_entry,
+                           &merged.memtable))
+        goto cleanup;
+
+    /* Parcourir uniquement les donnees visibles */
+    success = btree_ram_foreach(&merged.memtable,
+                                lsm_visit_visible_entry,
+                                &ctx);
+
+cleanup:
+    /* Liberer les ressources temporaires */
+    btree_ram_free(&merged.memtable);
+    free(ids);
+
+    return success;
 }

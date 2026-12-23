@@ -41,4 +41,16 @@ int lsm_tree_flush(LSMTree *tree);
 /* Compaction manuelle des SSTables */
 int lsm_tree_compact(LSMTree *tree);
 
+/* Parcourir toutes les donnees visibles du LSM-tree
+   sans doublons et sans les cles supprimees */
+int lsm_tree_foreach(
+    const LSMTree *tree,
+    int (*visit)(
+        const char *key,
+        int value,
+        void *context
+    ),
+    void *context
+);
+
 #endif
