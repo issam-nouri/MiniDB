@@ -278,3 +278,62 @@ void storage_btree_close(void)
     // Aucun fichier ne reste ouvert.
     // L'index est deja persistant sur disque.
 }
+
+/* Reconstruire les dernieres valeurs du journal */
+int storage_log_foreach(
+    StorageVisitFn visit,
+    void *context
+)
+{
+    if (!visit)
+        return 0;
+
+    FILE *file = fopen(LOG_FILE, "rb");
+
+    if (!file)
+        return 0;
+
+    /* Creation du B-tree temporaire */
+    BTreeRam latest;
+
+    btree_ram_init(&latest);
+
+    int ok = 1;
+
+    char line[256];
+    char key[KEY_SIZE];
+    int value;
+
+    /* Parcourir data.log */
+    while (fgets(line, sizeof(line), file))
+    {
+        if (!parse_record(line, key, &value) ||
+            !btree_ram_set(&latest, key, value))
+        {
+            ok = 0;
+            break;
+        }
+    }
+
+    /* Verification des erreurs */
+    if (ferror(file))
+        ok = 0;
+
+    if (fclose(file) != 0)
+        ok = 0;
+
+    /* Parcourir les valeurs finales */
+    if (ok)
+    {
+        ok = btree_ram_foreach(
+            &latest,
+            visit,
+            context
+        );
+    }
+
+    /* Liberation de la memoire */
+    btree_ram_free(&latest);
+
+    return ok;
+}

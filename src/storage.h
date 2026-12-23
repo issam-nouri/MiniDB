@@ -17,4 +17,20 @@ int storage_get(const char *key, int *value);
 
 void storage_close(void);
 
+/* Fonction de visite des donnees */
+typedef int (*StorageVisitFn)(
+    const char *key,
+    int value,
+    void *context
+);
+
+/* Parcourir toutes les donnees visibles */
+int storage_foreach(
+    StorageVisitFn visit,
+    void *context
+);
+
+/* Reinitialiser le stockage actif */
+int storage_clear(void);
+
 #endif

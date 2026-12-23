@@ -8,6 +8,7 @@ data/sstables/*
 data/*.tmp
 data/*.btree
 data/replication.log
+data/backup_*/
 
 #preserve data directory
 !data/.gitkeep

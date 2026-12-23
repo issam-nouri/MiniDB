@@ -1,6 +1,7 @@
 #include "replication.h"
 #include "replication_log.h"
 #include "storage.h"
+#include "btree_ram.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -9,7 +10,77 @@
 /* Gestionnaire principal de replication */
 static ReplicationManager manager = {0};
 
-/* Initialiser le gestionnaire de replication */
+/* Collecter les dernieres valeurs du journal */
+static int collect_set(
+    uint64_t sequence,
+    const char *key,
+    int value,
+    void *context
+)
+{
+    (void)sequence;
+
+    return btree_ram_set(
+        (BTreeRam *)context,
+        key,
+        value
+    );
+}
+
+/* Restaurer une cle si necessaire */
+static int restore_key(
+    const char *key,
+    int value,
+    void *context
+)
+{
+    (void)context;
+
+    int current;
+
+    /* La valeur est deja correcte */
+    if (storage_get(key, &current) &&
+        current == value)
+    {
+        return 1;
+    }
+
+    /* Restaurer la valeur */
+    return storage_set(key, value);
+}
+
+/* Recuperation du Primary */
+static int primary_recover(void)
+{
+    BTreeRam latest;
+
+    /* Initialiser un B-tree temporaire */
+    btree_ram_init(&latest);
+
+    /* Recuperer les dernieres valeurs */
+    int ok = replication_log_replay(
+        1,
+        collect_set,
+        &latest
+    );
+
+    /* Restaurer le stockage local */
+    if (ok)
+    {
+        ok = btree_ram_foreach(
+            &latest,
+            restore_key,
+            NULL
+        );
+    }
+
+    /* Liberer la memoire */
+    btree_ram_free(&latest);
+
+    return ok;
+}
+
+
 int replication_init(void)
 {
     if (manager.initialized)
@@ -19,6 +90,13 @@ int replication_init(void)
 
     if (!replication_log_init(REPLICATION_LOG_PATH))
         return 0;
+
+    /* Recuperation apres une panne */
+    if (!primary_recover())
+    {
+        replication_log_close();
+        return 0;
+    }
 
     manager.replica_count = 0;
     manager.initialized = 1;
