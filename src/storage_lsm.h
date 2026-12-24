@@ -9,6 +9,9 @@ int storage_lsm_get(const char *key, int *value);
 
 int storage_lsm_delete(const char *key);
 
+/* Parcourir les donnees visibles */
+int storage_lsm_foreach(int (*visit)(const char *key, int value, void *context), void *context);
+
 void storage_lsm_close(void);
 
 #endif

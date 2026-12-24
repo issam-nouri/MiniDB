@@ -1,11 +1,37 @@
 #define _XOPEN_SOURCE 700
-
+#include "storage_lsm.h"
+#include <string.h>
 #include "storage.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+/* Verifier les donnees exportees */
+static int check_export(const char *key, int value, void *context)
+{
+    int *count = context;
+
+    if (*count == 0)
+    {
+        assert(strcmp(key, "nabila") == 0);
+        assert(value == 500);
+    }
+    else if (*count == 1)
+    {
+        assert(strcmp(key, "zineb") == 0);
+        assert(value == 200);
+    }
+    else
+    {
+        return 0;
+    }
+
+    (*count)++;
+    return 1;
+}
+
 
 int main(void)
 {
@@ -60,6 +86,11 @@ int main(void)
 
     assert(!storage_get("ali", &value));
 
+    /* Verifier l'export des donnees */
+    int count = 0;
+
+    assert(storage_lsm_foreach(check_export, &count));
+    assert(count == 2);
     /* Reinsertion apres suppression */
     assert(storage_set("ali", 400));
     assert(storage_get("ali", &value));

@@ -60,6 +60,13 @@ int storage_lsm_delete(const char *key)
     return lsm_tree_delete(&tree, key);
 }
 
+
+/* Parcourir les donnees pour le snapshot */
+int storage_lsm_foreach(int (*visit)(const char *key, int value, void *context), void *context)
+{
+    return lsm_tree_foreach(&tree, visit, context);
+}
+
 /* Fermer le moteur */
 void storage_lsm_close(void)
 {
