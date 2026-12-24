@@ -13,3 +13,14 @@ data/lsm.wal
 
 # Conserver le dossier data
 !data/.gitkeep
+
+# Dossiers temporaires des tests LSM-Tree
+/test_compaction_*/
+/test_auto_compaction_*/
+/test_sstable_id_*/
+/test_lsm_tree_*/
+/test_lsm_delete_*/
+/test_lsm_auto_flush_*/
+/test_foreach_*/
+/test_recovery_*/
+/test_load_10000_*/
