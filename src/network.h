@@ -36,6 +36,12 @@ int network_send_all(NetSocket sock, const void *data, size_t length);
 /* Recevoir une ligne */
 int network_receive_line(NetSocket sock, char *buffer, size_t size);
 
+/* Surveiller plusieurs sockets */
+int network_wait_readable(const NetSocket *sockets, int count, int *ready, int timeout_ms);
+
+/* Configurer les delais d'attente */
+int network_set_timeout(NetSocket sock, int timeout_ms);
+
 /* Fermer une socket */
 void network_close(NetSocket sock);
 

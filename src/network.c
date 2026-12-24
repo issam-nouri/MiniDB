@@ -3,6 +3,7 @@
 #include <string.h>
 #include <errno.h>
 #include <limits.h>
+#include <sys/select.h>
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -212,6 +213,118 @@ int network_receive_line(NetSocket sock, char *buffer, size_t size)
 
         buffer[total++] = c;
     }
+}
+/* Surveiller plusieurs sockets */
+int network_wait_readable(const NetSocket *sockets, int count,
+                          int *ready, int timeout_ms)
+{
+    if (sockets == NULL || ready == NULL ||
+        count <= 0 || count > FD_SETSIZE || timeout_ms < 0)
+        return -1;
+
+    fd_set read_set;
+    FD_ZERO(&read_set);
+
+#ifndef _WIN32
+    int max_socket = 0;
+#endif
+
+    /* Ajouter les sockets a surveiller */
+    for (int i = 0; i < count; i++)
+    {
+        ready[i] = 0;
+
+        if (sockets[i] == NET_INVALID_SOCKET)
+            continue;
+
+#ifndef _WIN32
+        if (sockets[i] < 0 || sockets[i] >= FD_SETSIZE)
+            return -1;
+
+        if (sockets[i] > max_socket)
+            max_socket = sockets[i];
+#endif
+
+        FD_SET(sockets[i], &read_set);
+    }
+
+    /* Verifier la presence de sockets valides */
+    int valid = 0;
+
+    for (int i = 0; i < count; i++)
+    {
+        if (sockets[i] != NET_INVALID_SOCKET)
+            valid++;
+    }
+
+    if (valid == 0)
+        return -1;
+
+    /* Configurer le temps d'attente */
+    struct timeval timeout;
+
+    timeout.tv_sec = timeout_ms / 1000;
+    timeout.tv_usec = (timeout_ms % 1000) * 1000;
+
+    /* Attendre les sockets disponibles */
+#ifdef _WIN32
+    int result = select(0, &read_set, NULL, NULL, &timeout);
+#else
+    int result = select(max_socket + 1, &read_set,
+                        NULL, NULL, &timeout);
+#endif
+
+    if (result <= 0)
+        return result;
+
+    /* Identifier les sockets disponibles */
+    int ready_count = 0;
+
+    for (int i = 0; i < count; i++)
+    {
+        if (sockets[i] != NET_INVALID_SOCKET &&
+            FD_ISSET(sockets[i], &read_set))
+        {
+            ready[i] = 1;
+            ready_count++;
+        }
+    }
+
+    return ready_count;
+}
+
+/* Configurer les delais d'attente */
+int network_set_timeout(NetSocket sock, int timeout_ms)
+{
+    if (sock == NET_INVALID_SOCKET || timeout_ms <= 0)
+        return -1;
+
+#ifdef _WIN32
+    DWORD timeout = (DWORD)timeout_ms;
+
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
+                   (const char *)&timeout, sizeof(timeout)) != 0)
+        return -1;
+
+    if (setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO,
+                   (const char *)&timeout, sizeof(timeout)) != 0)
+        return -1;
+#else
+    struct timeval timeout;
+
+    timeout.tv_sec = timeout_ms / 1000;
+    timeout.tv_usec = (timeout_ms % 1000) * 1000;
+
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
+                   &timeout, sizeof(timeout)) != 0)
+        return -1;
+
+    if (setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO,
+                   &timeout, sizeof(timeout)) != 0)
+        return -1;
+#endif
+
+    return 0;
 }
 
 /* Fermer une socket */
