@@ -99,17 +99,33 @@ static int decode_value(int64_t encoded, int *value)
 
 int btree_ram_set(BTreeRam *tree, const char *key, int value)
 {
-    if (tree == NULL || key == NULL ||
-        key[0] == '\0' || strlen(key) >= KEY_SIZE)
+    if (tree == NULL || key == NULL || key[0] == '\0' || strlen(key) >= KEY_SIZE)
         return 0;
 
     int64_t previous;
+    int exists = btree_find_offset(tree->root_page, key, &previous, ram_read_node, tree);
+
+    if (!btree_insert(&tree->root_page, key, encode_value(value), ram_read_node, ram_write_node, ram_allocate_node, tree))
+        return 0;
+
+    if (!exists)
+        tree->count++;
+
+    return 1;
+}
+
+/* Marquer une cle comme supprimee dans le btree ram */
+int btree_ram_delete(BTreeRam *tree, const char *key)
+{
+    if (tree == NULL || key == NULL || key[0] == '\0' || strlen(key) >= KEY_SIZE)
+        return 0;
+
+    int64_t previous;
+
     int exists = btree_find_offset(
         tree->root_page, key, &previous, ram_read_node, tree);
 
-    if (!btree_insert(&tree->root_page, key, encode_value(value),
-                      ram_read_node, ram_write_node,
-                      ram_allocate_node, tree))
+    if (!btree_insert(&tree->root_page, key, INT64_MAX, ram_read_node, ram_write_node, ram_allocate_node, tree))
         return 0;
 
     if (!exists)
@@ -133,10 +149,26 @@ int btree_ram_get(const BTreeRam *tree, const char *key, int *value)
     return decode_value(encoded, value);
 }
 
-/* Parcours croissant, utile pour ecrire une SSTable triee plus tard. */
-static int ram_visit_node(const BTreeRam *tree, uint32_t page_id,
-                          BTreeRamVisitFn visit, void *context)
+/* verifier si une cle existe ou est supprimee */
+int btree_ram_get_status(const BTreeRam *tree, const char *key, int *value)
 {
+    if (tree == NULL || key == NULL || value == NULL ||
+        key[0] == '\0' || strlen(key) >= KEY_SIZE)
+        return 0;
+
+    int64_t encoded;
+
+    if (!btree_find_offset(tree->root_page, key, &encoded, ram_read_node, (void *)tree))
+        return 0;
+
+    if (encoded == INT64_MAX)
+        return 2;
+
+    return decode_value(encoded, value);
+}
+
+/* Parcours croissant, utile pour ecrire une SSTable triee plus tard. */
+static int ram_visit_node(const BTreeRam *tree, uint32_t page_id, BTreeRamVisitFn visit, void *context){
     if (page_id == 0 || page_id >= tree->next_page)
         return 0;
 
@@ -148,9 +180,13 @@ static int ram_visit_node(const BTreeRam *tree, uint32_t page_id,
             !ram_visit_node(tree, node->children[i], visit, context))
             return 0;
 
-        int value;
-        if (!decode_value(node->data_offsets[i], &value) ||
-            !visit(node->keys[i], value, context))
+        int value = 0;
+        int deleted = (node->data_offsets[i] == INT64_MAX);
+
+        if (!deleted && !decode_value(node->data_offsets[i], &value))
+            return 0;
+
+        if (!visit(node->keys[i], value, deleted, context))
             return 0;
     }
 

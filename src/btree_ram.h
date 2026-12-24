@@ -12,11 +12,18 @@ typedef struct {
     size_t count;
 } BTreeRam;
 
-typedef int (*BTreeRamVisitFn)(const char *key, int value, void *context);
+typedef int (*BTreeRamVisitFn)(const char *key, int value, int deleted, void *context);
 
 void btree_ram_init(BTreeRam *tree);
 int btree_ram_set(BTreeRam *tree, const char *key, int value);
+
+int btree_ram_delete(BTreeRam *tree, const char *key);
+
 int btree_ram_get(const BTreeRam *tree, const char *key, int *value);
+
+/* 0 = absente, 1 = trouvee, 2 = supprimee */
+int btree_ram_get_status(const BTreeRam *tree, const char *key, int *value);
+
 int btree_ram_foreach(const BTreeRam *tree, BTreeRamVisitFn visit, void *context);
 void btree_ram_free(BTreeRam *tree);
 
