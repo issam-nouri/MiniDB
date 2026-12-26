@@ -1,3 +1,6 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "lsm_tree.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -5,6 +8,78 @@
 #include <errno.h>
 #include <dirent.h>
 #include <limits.h>
+
+/* Compatibilite Windows et Linux */
+#ifdef _WIN32
+#include <direct.h>
+#include <windows.h>
+
+#define lsm_mkdir(path) _mkdir(path)
+#define lsm_rmdir(path) _rmdir(path)
+
+#else
+#include <unistd.h>
+
+#define lsm_mkdir(path) mkdir(path, 0700)
+#define lsm_rmdir(path) rmdir(path)
+
+#endif
+
+/* Repertoire temporaire pendant la reinitialisation */
+#define LSM_PENDING "data/lsm_clear.pending"
+
+/* Types de chemins utilises en interne */
+enum LsmPath
+{
+    PATH_BAD,
+    PATH_MISSING,
+    PATH_FILE,
+    PATH_DIR
+};
+
+/* Verifier le type d'un chemin et refuser les liens */
+static enum LsmPath lsm_path(const char *name)
+{
+#ifdef _WIN32
+
+    DWORD flags = GetFileAttributesA(name);
+
+    if (flags == INVALID_FILE_ATTRIBUTES)
+        return GetLastError() == ERROR_FILE_NOT_FOUND
+                   ? PATH_MISSING
+                   : PATH_BAD;
+
+    /* Refuser les liens et points de reanalyse */
+    if (flags & FILE_ATTRIBUTE_REPARSE_POINT)
+        return PATH_BAD;
+
+    return (flags & FILE_ATTRIBUTE_DIRECTORY)
+               ? PATH_DIR
+               : PATH_FILE;
+
+#else
+
+    struct stat info;
+
+    if (lstat(name, &info) != 0)
+        return errno == ENOENT ? PATH_MISSING : PATH_BAD;
+
+    if (S_ISDIR(info.st_mode))
+        return PATH_DIR;
+
+    return S_ISREG(info.st_mode) ? PATH_FILE : PATH_BAD;
+
+#endif
+}
+
+/* Creer un repertoire uniquement s'il n'existe pas */
+static int lsm_ensure_dir(const char *path)
+{
+    enum LsmPath kind = lsm_path(path);
+
+    return kind == PATH_DIR ||
+           (kind == PATH_MISSING && lsm_mkdir(path) == 0);
+}
 
 static int lsm_wal_recover(LSMTree *tree);
 static int lsm_maybe_compact(LSMTree *tree);
@@ -64,7 +139,7 @@ static int lsm_apply_set(LSMTree *tree, const char *key, int value, int write_wa
     size_t key_length = strlen(key);
 
     if (key_length == 0 || key_length >= LSM_KEY_SIZE ||
-        strpbrk(key, " \t\r\n") != NULL)
+        strpbrk(key, " \t\r\n\v\f") != NULL)
         return 0;
 
     /* Enregistrer l'operation dans le WAL */
@@ -82,7 +157,7 @@ static int lsm_apply_delete(LSMTree *tree, const char *key, int write_wal)
         return 0;
 
     if (key[0] == '\0' || strlen(key) >= LSM_KEY_SIZE ||
-        strpbrk(key, " \t\r\n") != NULL)
+        strpbrk(key, " \t\r\n\v\f") != NULL)
         return 0;
 
     /* enregistrer dans le wal */
@@ -100,6 +175,18 @@ int lsm_tree_init(LSMTree *tree)
 
     /* Initialiser la MemTable B-Tree RAM */
     btree_ram_init(&tree->memtable);
+
+    /* Verifier ou creer le repertoire principal */
+    if (!lsm_ensure_dir("data"))
+        return 0;
+
+    /* Refuser une reinitialisation interrompue */
+    if (lsm_path(LSM_PENDING) != PATH_MISSING)
+        return 0;
+
+    /* Verifier ou creer le repertoire des SSTables */
+    if (!lsm_ensure_dir(LSM_SSTABLE_DIR))
+        return 0;
 
     /* Recuperer les donnees du WAL */
     if (!lsm_wal_recover(tree))
@@ -133,7 +220,7 @@ static int lsm_wal_recover(LSMTree *tree)
     char line[256];
     char key[LSM_KEY_SIZE];
     char extra;
-    int value;
+    char number[50];
     int success = 1;
 
     while (fgets(line, sizeof(line), file) != NULL)
@@ -150,15 +237,35 @@ static int lsm_wal_recover(LSMTree *tree)
         int ok = 0;
 
         if (strncmp(line, "SET ", 4) == 0)
+{
+    /* Lire la valeur sous forme de texte */
+    if (sscanf(line + 4, "%49s%*[ \t]%49s %c",
+               key, number, &extra) == 2)
+    {
+        char *end;
+
+        /* Reinitialiser les erreurs de conversion */
+        errno = 0;
+
+        /* Convertir la valeur en entier long */
+        long parsed = strtol(number, &end, 10);
+
+        /* Verifier la validite et les limites de l'entier */
+        if (errno == 0 &&
+            end != number &&
+            *end == '\0' &&
+            parsed >= INT_MIN &&
+            parsed <= INT_MAX)
         {
-            if (sscanf(line + 4, "%49s %d %c", key, &value, &extra) == 2)
-                ok = lsm_apply_set(tree, key, value, 0);
+            ok = lsm_apply_set(tree, key, (int)parsed, 0);
         }
+    }
+}
         else if (strncmp(line, "DELETE ", 7) == 0)
-        {
-            if (sscanf(line + 7, "%49s %c", key, &extra) == 1)
-                ok = lsm_apply_delete(tree, key, 0);
-        }
+{
+    if (sscanf(line + 7, "%49s %c", key, &extra) == 1)
+        ok = lsm_apply_delete(tree, key, 0);
+}
 
         if (!ok)
         {
@@ -536,7 +643,7 @@ int lsm_tree_write_sstable(const LSMTree *tree)
 
         int success = 1;
         /* Parcourir le B-Tree RAM dans l'ordre des cles */
-        if (!btree_ram_foreach(&tree->memtable, lsm_write_entry, file))
+        if (!btree_ram_foreach_raw(&tree->memtable, lsm_write_entry, file))
         {
             success = 0;
         }
@@ -949,15 +1056,7 @@ static int lsm_maybe_compact(LSMTree *tree)
    Parcours des donnees visibles pour les snapshots
    ========================================================= */
 
-/* Contexte du callback d'export */
-typedef struct
-{
-    int (*visit)(const char *key, int value, void *context);
-    void *context;
-} LSMVisitContext;
-
-
-/* Copier les entrees de la MemTable dans le B-Tree temporaire */
+/* Copier les entrees de la MemTable dans l'arbre temporaire */
 static int lsm_copy_memtable_entry(
     const char *key,
     int value,
@@ -969,7 +1068,7 @@ static int lsm_copy_memtable_entry(
     if (merged == NULL || key == NULL)
         return 0;
 
-    /* Appliquer les suppressions les plus recentes */
+    /* Conserver les suppressions */
     if (deleted)
         return btree_ram_delete(merged, key);
 
@@ -977,34 +1076,13 @@ static int lsm_copy_memtable_entry(
     return btree_ram_set(merged, key, value);
 }
 
-
-/* Transmettre uniquement les entrees visibles */
-static int lsm_visit_visible_entry(
-    const char *key,
-    int value,
-    int deleted,
-    void *context)
-{
-    LSMVisitContext *ctx = context;
-
-    if (ctx == NULL || ctx->visit == NULL || key == NULL)
-        return 0;
-
-    /* Ignorer les cles supprimees */
-    if (deleted)
-        return 1;
-
-    /* Appeler la fonction fournie par l'utilisateur */
-    return ctx->visit(key, value, ctx->context);
-}
-
-/* Parcourir toutes les donnees visibles du LSM-tree */
+/* Parcourir uniquement les donnees visibles du LSM-tree */
 int lsm_tree_foreach(
     const LSMTree *tree,
     int (*visit)(const char *key, int value, void *context),
     void *context)
 {
-    /* Verifier les parametres */
+    /* Verifier les arguments */
     if (tree == NULL || visit == NULL)
         return 0;
 
@@ -1015,42 +1093,215 @@ int lsm_tree_foreach(
     if (!lsm_collect_sstable_ids(&ids, &count))
         return 0;
 
-    /* Trier les SSTables de la plus ancienne
-       a la plus recente */
+    /* Trier les SSTables de la plus ancienne a la plus recente */
     if (count > 1)
         qsort(ids, count, sizeof(*ids), lsm_compare_ids);
 
-    /* Initialiser un LSM temporaire */
+    /* Initialiser un arbre temporaire */
     LSMTree merged = {0};
     btree_ram_init(&merged.memtable);
 
-    /* Preparer le contexte du callback */
-    LSMVisitContext ctx = {visit, context};
-
     int success = 0;
 
-    /* Fusionner logiquement les SSTables */
+    /* Fusionner les donnees presentes sur disque */
     for (size_t i = 0; i < count; i++)
     {
         if (!lsm_merge_sstable(&merged, ids[i]))
             goto cleanup;
     }
 
-    /* Appliquer les modifications les plus recentes
-       presentes dans la MemTable */
-    if (!btree_ram_foreach(&tree->memtable,
-                           lsm_copy_memtable_entry,
-                           &merged.memtable))
+    /* Appliquer les modifications les plus recentes */
+    if (!btree_ram_foreach_raw(
+            &tree->memtable,
+            lsm_copy_memtable_entry,
+            &merged.memtable))
         goto cleanup;
 
-    /* Parcourir uniquement les donnees visibles */
-    success = btree_ram_foreach(&merged.memtable,
-                                lsm_visit_visible_entry,
-                                &ctx);
+    /* Exporter uniquement les entrees visibles */
+    success = btree_ram_foreach(
+        &merged.memtable,
+        visit,
+        context);
 
 cleanup:
+
     /* Liberer les ressources temporaires */
     btree_ram_free(&merged.memtable);
+    free(ids);
+
+    return success;
+}
+
+/* Deplacer une SSTable ou la restaurer en cas d'echec */
+static int lsm_move_sst(unsigned int id, int undo)
+{
+    char src[160];
+    char dst[160];
+
+    /* Construire le chemin original */
+    int a = snprintf(
+        src,
+        sizeof(src),
+        LSM_SSTABLE_DIR "/sst_%06u.sst",
+        id
+    );
+
+    /* Construire le chemin temporaire */
+    int b = snprintf(
+        dst,
+        sizeof(dst),
+        LSM_PENDING "/sst_%06u.sst",
+        id
+    );
+
+    /* Verifier la taille des chemins */
+    if (a < 0 || (size_t)a >= sizeof(src) ||
+        b < 0 || (size_t)b >= sizeof(dst))
+        return 0;
+
+    /* Inverser les chemins en cas de restauration */
+    const char *from = undo ? dst : src;
+    const char *to = undo ? src : dst;
+
+    /* Verifier les fichiers avant le deplacement */
+    return lsm_path(from) == PATH_FILE &&
+           lsm_path(to) == PATH_MISSING &&
+           rename(from, to) == 0;
+}
+
+/*
+ * Reinitialiser le moteur LSM-tree.
+ * Cette fonction necessite un acces exclusif au moteur.
+ */
+int lsm_tree_clear(LSMTree *tree)
+{
+    /* Verifier les arguments et les repertoires */
+    if (tree == NULL ||
+        lsm_path("data") != PATH_DIR ||
+        lsm_path(LSM_SSTABLE_DIR) != PATH_DIR ||
+        lsm_path(LSM_PENDING) != PATH_MISSING)
+        return 0;
+
+    /* Verifier le fichier WAL */
+    enum LsmPath wal = lsm_path(LSM_WAL_PATH);
+
+    if (wal != PATH_FILE && wal != PATH_MISSING)
+        return 0;
+
+    /* Recuperer les identifiants des SSTables */
+    unsigned int *ids = NULL;
+    size_t count = 0;
+    size_t moved = 0;
+
+    if (!lsm_collect_sstable_ids(&ids, &count))
+        return 0;
+
+    int success = 0;
+    int wal_moved = 0;
+
+    char backup[96];
+
+    /* Aucun fichier a sauvegarder */
+    if (count == 0 && wal == PATH_MISSING)
+        goto reset_memory;
+
+    /* Trouver un nom de sauvegarde disponible */
+    for (unsigned int n = 0; ; n++)
+    {
+        snprintf(
+            backup,
+            sizeof(backup),
+            "data/lsm_backup_%06u",
+            n
+        );
+
+        enum LsmPath kind = lsm_path(backup);
+
+        if (kind == PATH_MISSING)
+            break;
+
+        if (kind == PATH_BAD || n == 999999)
+            goto cleanup;
+    }
+
+    /* Creer le repertoire temporaire */
+    if (lsm_mkdir(LSM_PENDING) != 0)
+        goto cleanup;
+
+    /* Sauvegarder le WAL */
+    if (wal == PATH_FILE)
+    {
+        if (rename(
+                LSM_WAL_PATH,
+                LSM_PENDING "/lsm.wal"
+            ) != 0)
+            goto rollback;
+
+        wal_moved = 1;
+    }
+
+    /* Sauvegarder toutes les SSTables */
+    while (moved < count)
+    {
+        if (!lsm_move_sst(ids[moved], 0))
+            goto rollback;
+
+        moved++;
+    }
+
+    /* Finaliser la sauvegarde */
+    if (rename(LSM_PENDING, backup) != 0)
+        goto rollback;
+
+reset_memory:
+
+    /* Liberer et reinitialiser la MemTable */
+    btree_ram_free(&tree->memtable);
+
+    success = 1;
+    goto cleanup;
+
+rollback:
+
+    /* Restaurer les SSTables deja deplacees */
+    while (moved > 0)
+    {
+        moved--;
+
+        if (!lsm_move_sst(ids[moved], 1))
+        {
+            fprintf(
+                stderr,
+                "LSM : restauration manuelle requise pour %u\n",
+                ids[moved]
+            );
+        }
+    }
+
+    /* Restaurer le WAL */
+    if (wal_moved &&
+        (lsm_path(LSM_WAL_PATH) != PATH_MISSING ||
+         rename(LSM_PENDING "/lsm.wal", LSM_WAL_PATH) != 0))
+    {
+        fprintf(
+            stderr,
+            "LSM : restauration manuelle du WAL requise\n"
+        );
+    }
+
+    /* Supprimer le repertoire temporaire s'il est vide */
+    if (lsm_rmdir(LSM_PENDING) != 0)
+    {
+        fprintf(
+            stderr,
+            "LSM : arreter le moteur et examiner "
+            LSM_PENDING "\n"
+        );
+    }
+
+cleanup:
+
+    /* Liberer les ressources temporaires */
     free(ids);
 
     return success;

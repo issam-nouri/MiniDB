@@ -53,7 +53,7 @@ int main(void)
     assert(btree_ram_get(&tree, "cle0500", &value) && value == -12345);
 
     VisitContext visited = {{0}, 0};
-    assert(btree_ram_foreach(&tree, check_sorted, &visited));
+    assert(btree_ram_foreach_raw(&tree, check_sorted, &visited));
     assert(visited.visited == tree.count);
 
     btree_ram_free(&tree);
