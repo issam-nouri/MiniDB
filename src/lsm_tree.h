@@ -12,9 +12,15 @@
 #define LSM_MEMTABLE_MAX_KEYS 100
 #define LSM_COMPACTION_THRESHOLD 4
 
-/* Le moteur lsm-tree */
+/* Le moteur LSM-tree */
 typedef struct LSMTree {
     BTreeRam memtable;
+
+    /* Etat du moteur apres un echec de restauration
+       0 = moteur operationnel
+       1 = moteur bloque, restauration necessaire */
+    int blocked;
+
 } LSMTree;
 
 /* Initialisation */

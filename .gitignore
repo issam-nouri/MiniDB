@@ -26,3 +26,9 @@ data/lsm.wal
 
 # LSM load test directories
 /test_load_10000_*/
+
+# LSM storage reset backups
+/data/lsm_backup_*/
+
+# LSM interrupted reset directory
+/data/lsm_clear.pending/

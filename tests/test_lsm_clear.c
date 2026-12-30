@@ -88,6 +88,37 @@ static void empty(LSMTree *t)
     CHECK(lsm_tree_get(t, "Issam", &value) == 0);
 }
 
+/* Injection de fautes pour tester le double echec */
+#ifdef LSM_TEST_ROLLBACK
+
+/* Activation de la simulation */
+static int inject_failure = 0;
+
+/* Compteur des echecs provoques */
+static int failures = 0;
+
+/* Simuler les erreurs de renommage */
+int lsm_test_rename(const char *from, const char *to)
+{
+    /* Simuler l'echec du clear et du rollback */
+    if (inject_failure &&
+        (strcmp(from, "data/lsm_clear.pending") == 0 ||
+         strcmp(from, "data/lsm_clear.pending/lsm.wal") == 0))
+    {
+        failures++;
+
+        /* Simuler une erreur de permission */
+        errno = EACCES;
+
+        return -1;
+    }
+
+    /* Comportement normal */
+    return rename(from, to);
+}
+
+#endif
+
 int main(void)
 {
     isolate();
@@ -212,7 +243,108 @@ int main(void)
 
     puts("TC06 - Cles invalides et bornes INT_MIN/INT_MAX : PASSED");
 
+    #ifdef LSM_TEST_ROLLBACK
+
+    /* TC07 : Double echec du clear et du rollback */
+
+    /* Creer un nouveau repertoire temporaire isole */
+    isolate();
+
+    /* Initialiser le moteur */
+    CHECK(lsm_tree_init(&t) == 1);
+    CHECK(t.blocked == 0);
+
+    /* Inserer une donnee valide */
+    CHECK(lsm_tree_set(&t, "Hajar", 10) == 1);
+
+    /* Activer la simulation des echecs */
+    failures = 0;
+    inject_failure = 1;
+
+    /* Le clear doit echouer */
+    CHECK(lsm_tree_clear(&t) == 0);
+
+    /* Desactiver la simulation */
+    inject_failure = 0;
+
+    /* Verifier que les deux echecs ont ete provoques */
+    CHECK(failures == 2);
+
+    /* Le moteur doit etre bloque */
+    CHECK(t.blocked == 1);
+
+    /* Verifier la conservation du WAL original */
+    const char *saved = "data/lsm_clear.pending/lsm.wal";
+
+    same_text(saved, "SET Hajar 10\n");
+
+    /* Verifier le blocage des operations */
+    seen = 0;
+
+    /* SET */
+    CHECK(lsm_tree_set(&t, "Zaynab", 20) == 0);
+
+    /* DELETE */
+    CHECK(lsm_tree_delete(&t, "Hajar") == 0);
+
+    /* GET */
+    CHECK(lsm_tree_get(&t, "Hajar", &v) == 0);
+
+    /* WRITE SSTABLE */
+    CHECK(lsm_tree_write_sstable(&t) == 0);
+
+    /* FLUSH */
+    CHECK(lsm_tree_flush(&t) == 0);
+
+    /* COMPACTION */
+    CHECK(lsm_tree_compact(&t) == 0);
+
+    /* FOREACH */
+    CHECK(lsm_tree_foreach(&t, count_entry, &seen) == 0);
+    CHECK(seen == 0);
+
+    /* CLEAR */
+    CHECK(lsm_tree_clear(&t) == 0);
+
+    /* Verifier qu'aucun nouveau fichier actif n'a ete cree */
+    CHECK(!exists(LSM_WAL_PATH));
+    CHECK(!exists("data/sstables/sst_000001.sst"));
+
+    /* Verifier que les donnees originales restent intactes */
+    same_text(saved, "SET Hajar 10\n");
+
+    /* La fermeture doit rester possible */
+    lsm_tree_close(&t);
+
+    /* Refuser le redemarrage tant que pending existe */
+    CHECK(lsm_tree_init(&t) == 0);
+
+    /* Simuler une restauration manuelle dans le dossier de test */
+    CHECK(rename(saved, LSM_WAL_PATH) == 0);
+    CHECK(RD("data/lsm_clear.pending") == 0);
+
+    /* Verifier la reprise normale du moteur */
+    CHECK(lsm_tree_init(&t) == 1);
+    CHECK(t.blocked == 0);
+
+    /* Verifier la recuperation de la donnee originale */
+    CHECK(lsm_tree_get(&t, "Hajar", &v) == 1 && v == 10);
+
+    /* Verifier que les nouvelles insertions sont autorisees */
+    CHECK(lsm_tree_set(&t, "Zaynab", 20) == 1);
+
+    /* Liberation des ressources */
+    lsm_tree_close(&t);
+
+    puts("TC07 - Double echec du clear et du rollback : PASSED");
+
+    puts("7/7 tests PASSED");
+
+#else
+
     puts("6/6 tests PASSED");
+
+#endif
 
     return 0;
 }

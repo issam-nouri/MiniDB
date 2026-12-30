@@ -173,6 +173,9 @@ int lsm_tree_init(LSMTree *tree)
     if (tree == NULL)
         return 0;
 
+    /* Bloquer le moteur pendant l'initialisation */
+    tree->blocked = 1;
+
     /* Initialiser la MemTable B-Tree RAM */
     btree_ram_init(&tree->memtable);
 
@@ -194,6 +197,9 @@ int lsm_tree_init(LSMTree *tree)
         lsm_tree_close(tree);
         return 0;
     }
+
+    /* Autoriser les operations apres initialisation reussie */
+    tree->blocked = 0;
 
     return 1;
 }
@@ -288,13 +294,16 @@ static int lsm_wal_recover(LSMTree *tree)
     return success;
 }
 
-/* ajouter une cle et verifier la taille de la memtable */
 int lsm_tree_set(LSMTree *tree, const char *key, int value)
 {
+    /* Refuser les operations si le moteur est bloque */
+    if (tree == NULL || tree->blocked)
+        return 0;
+
     if (!lsm_apply_set(tree, key, value, 1))
         return 0;
 
-    /* flush automatique si la memtable est pleine */
+    /* Flush automatique si la MemTable est pleine */
     if (tree->memtable.count >= LSM_MEMTABLE_MAX_KEYS)
         return lsm_tree_flush(tree);
 
@@ -303,10 +312,14 @@ int lsm_tree_set(LSMTree *tree, const char *key, int value)
 /* supprimer une cle et verifier la taille de la memtable */
 int lsm_tree_delete(LSMTree *tree, const char *key)
 {
+    /* Refuser les operations si le moteur est bloque */
+    if (tree == NULL || tree->blocked)
+        return 0;
+
     if (!lsm_apply_delete(tree, key, 1))
         return 0;
 
-    /* flush automatique si la memtable est pleine */
+    /* Flush automatique si la MemTable est pleine */
     if (tree->memtable.count >= LSM_MEMTABLE_MAX_KEYS)
         return lsm_tree_flush(tree);
 
@@ -483,7 +496,9 @@ static int lsm_sstable_get(const char *key, int *value)
  */
 int lsm_tree_get(const LSMTree *tree, const char *key, int *value)
 {
-    if (tree == NULL || key == NULL || value == NULL)
+        /* Refuser la lecture si le moteur est bloque */
+    if (tree == NULL || tree->blocked ||
+        key == NULL || value == NULL)
         return 0;
 
     if (key[0] == '\0' || strlen(key) >= LSM_KEY_SIZE)
@@ -581,7 +596,9 @@ static unsigned int lsm_next_sstable_id(void)
  */
 int lsm_tree_write_sstable(const LSMTree *tree)
 {
-    if (tree == NULL || tree->memtable.count == 0)
+        /* Refuser l'ecriture si le moteur est bloque */
+    if (tree == NULL || tree->blocked ||
+        tree->memtable.count == 0)
     {
         return 0;
     }
@@ -937,7 +954,8 @@ static int lsm_merge_sstable(LSMTree *merged, unsigned int id)
 /* Compaction manuelle des SSTables */
 int lsm_tree_compact(LSMTree *tree)
 {
-    if (tree == NULL)
+        /* Refuser la compaction si le moteur est bloque */
+    if (tree == NULL || tree->blocked)
         return 0;
 
     unsigned int *ids = NULL;
@@ -1082,8 +1100,8 @@ int lsm_tree_foreach(
     int (*visit)(const char *key, int value, void *context),
     void *context)
 {
-    /* Verifier les arguments */
-    if (tree == NULL || visit == NULL)
+        /* Refuser l'export si le moteur est bloque */
+    if (tree == NULL || tree->blocked || visit == NULL)
         return 0;
 
     unsigned int *ids = NULL;
@@ -1169,18 +1187,41 @@ static int lsm_move_sst(unsigned int id, int undo)
            rename(from, to) == 0;
 }
 
+
+/* Injection de fautes uniquement pendant les tests */
+#ifdef LSM_TEST_ROLLBACK
+
+int lsm_test_rename(const char *from, const char *to);
+
+#define CLEAR_RENAME lsm_test_rename
+
+#else
+
+#define CLEAR_RENAME rename
+
+#endif
+
 /*
  * Reinitialiser le moteur LSM-tree.
  * Cette fonction necessite un acces exclusif au moteur.
  */
 int lsm_tree_clear(LSMTree *tree)
 {
-    /* Verifier les arguments et les repertoires */
-    if (tree == NULL ||
-        lsm_path("data") != PATH_DIR ||
-        lsm_path(LSM_SSTABLE_DIR) != PATH_DIR ||
-        lsm_path(LSM_PENDING) != PATH_MISSING)
+        /* Verifier les arguments et l'etat du moteur */
+    if (tree == NULL || tree->blocked)
         return 0;
+
+    /* Verifier les repertoires */
+    if (lsm_path("data") != PATH_DIR ||
+        lsm_path(LSM_SSTABLE_DIR) != PATH_DIR)
+        return 0;
+
+    /* Detecter une reinitialisation interrompue */
+    if (lsm_path(LSM_PENDING) != PATH_MISSING)
+    {
+        tree->blocked = 1;
+        return 0;
+    }
 
     /* Verifier le fichier WAL */
     enum LsmPath wal = lsm_path(LSM_WAL_PATH);
@@ -1198,6 +1239,7 @@ int lsm_tree_clear(LSMTree *tree)
 
     int success = 0;
     int wal_moved = 0;
+    int rollback_failed = 0;
 
     char backup[96];
 
@@ -1249,8 +1291,8 @@ int lsm_tree_clear(LSMTree *tree)
         moved++;
     }
 
-    /* Finaliser la sauvegarde */
-    if (rename(LSM_PENDING, backup) != 0)
+        /* Finaliser la sauvegarde */
+    if (CLEAR_RENAME(LSM_PENDING, backup) != 0)
         goto rollback;
 
 reset_memory:
@@ -1270,6 +1312,8 @@ rollback:
 
         if (!lsm_move_sst(ids[moved], 1))
         {
+            rollback_failed = 1;
+
             fprintf(
                 stderr,
                 "LSM : restauration manuelle requise pour %u\n",
@@ -1279,23 +1323,41 @@ rollback:
     }
 
     /* Restaurer le WAL */
-    if (wal_moved &&
+        if (wal_moved &&
         (lsm_path(LSM_WAL_PATH) != PATH_MISSING ||
-         rename(LSM_PENDING "/lsm.wal", LSM_WAL_PATH) != 0))
+         CLEAR_RENAME(LSM_PENDING "/lsm.wal", LSM_WAL_PATH) != 0))
     {
+        rollback_failed = 1;
+
         fprintf(
             stderr,
             "LSM : restauration manuelle du WAL requise\n"
         );
     }
 
-    /* Supprimer le repertoire temporaire s'il est vide */
-    if (lsm_rmdir(LSM_PENDING) != 0)
+    /* Supprimer le dossier temporaire si le rollback a reussi */
+    if (!rollback_failed)
     {
+        if (lsm_rmdir(LSM_PENDING) != 0)
+        {
+            rollback_failed = 1;
+
+            fprintf(
+                stderr,
+                "LSM : impossible de supprimer le dossier pending\n"
+            );
+        }
+    }
+
+    /* Bloquer le moteur si la restauration est incomplete */
+    if (rollback_failed)
+    {
+        tree->blocked = 1;
+
         fprintf(
             stderr,
-            "LSM : arreter le moteur et examiner "
-            LSM_PENDING "\n"
+            "LSM : moteur bloque apres echec du rollback. "
+            "Restauration manuelle necessaire.\n"
         );
     }
 
