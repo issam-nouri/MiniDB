@@ -182,6 +182,9 @@ int network_receive_line(NetSocket sock, char *buffer, size_t size)
 
     size_t total = 0;
     char c;
+    int invalid = 0;
+
+    buffer[0] = '\0';
 
     while (1)
     {
@@ -197,31 +200,42 @@ int network_receive_line(NetSocket sock, char *buffer, size_t size)
             continue;
 #endif
 
-        /* Erreur de reception */
-        if (received < 0)
-            return -1;
+        /* Erreur ou fermeture de la connexion */
+        if (received <= 0)
+        {
+            buffer[0] = '\0';
 
-        /* Connexion fermee */
-        if (received == 0)
-            return total == 0 ? 0 : -1;
+            if (received == 0 && total == 0 && !invalid)
+                return 0;
+
+            return -1;
+        }
 
         /* Fin du message */
         if (c == '\n')
         {
+            if (invalid)
+                return -1;
+
             if (total > 0 && buffer[total - 1] == '\r')
                 total--;
 
             buffer[total] = '\0';
 
-            if (total == 0)
-                return -1;
-
-            return (int)total;
+            return total == 0 ? -1 : (int)total;
         }
+
+        /* Ignorer le reste du message invalide */
+        if (invalid)
+            continue;
 
         /* Message invalide ou trop long */
         if (c == '\0' || total >= size - 1)
-            return -1;
+        {
+            invalid = 1;
+            buffer[0] = '\0';
+            continue;
+        }
 
         buffer[total++] = c;
     }

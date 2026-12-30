@@ -57,12 +57,58 @@ static void test_incomplete_message(void)
     printf("Test message incomplet reussi.\n");
 }
 
+/* Lire le bon ACK apres une ligne invalide */
+static void test_invalid_then_valid(void)
+{
+    NetSocket server = network_create_server(5009);
+    assert(server != NET_INVALID_SOCKET);
+
+    NetSocket client = network_connect("127.0.0.1", 5009);
+    assert(client != NET_INVALID_SOCKET);
+
+    NetSocket peer = network_accept(server);
+    assert(peer != NET_INVALID_SOCKET);
+
+    assert(network_set_timeout(client, 2000) == 0);
+
+    char buffer[8];
+
+    /* Ligne trop longue suivie de ACK 2 */
+    const char msg1[] = "12345678ACK 1\nACK 2\n";
+
+    assert(network_send_all(peer, msg1, sizeof(msg1) - 1) == 0);
+
+    assert(network_receive_line(client, buffer, sizeof(buffer)) == -1);
+
+    assert(network_receive_line(client, buffer, sizeof(buffer)) == 5);
+    assert(strcmp(buffer, "ACK 2") == 0);
+
+    puts("Test apres une ligne trop longue reussi.");
+
+    /* Ligne avec un octet nul suivie de ACK 4 */
+    const char msg2[] = "X\0ACK 3\nACK 4\n";
+
+    assert(network_send_all(peer, msg2, sizeof(msg2) - 1) == 0);
+
+    assert(network_receive_line(client, buffer, sizeof(buffer)) == -1);
+
+    assert(network_receive_line(client, buffer, sizeof(buffer)) == 5);
+    assert(strcmp(buffer, "ACK 4") == 0);
+
+    puts("Test apres un octet nul reussi.");
+
+    network_close(client);
+    network_close(peer);
+    network_close(server);
+}
+
 int main(void)
 {
     assert(network_init() == 0);
 
     test_long_message();
     test_incomplete_message();
+    test_invalid_then_valid();
 
     network_cleanup();
 
