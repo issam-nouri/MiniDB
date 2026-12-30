@@ -3,9 +3,9 @@
 #include <string.h>
 #include <errno.h>
 #include <limits.h>
-#include <sys/select.h>
 
 #ifndef _WIN32
+#include <sys/select.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
