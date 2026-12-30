@@ -27,10 +27,16 @@ int network_init(void)
     return 0;
 }
 
-/* Creer le serveur TCP */
+/* Creer un serveur local */
 NetSocket network_create_server(int port)
 {
-    if (port < 1 || port > 65535)
+    return network_create_server_on("127.0.0.1", port);
+}
+
+/* Creer le serveur TCP */
+NetSocket network_create_server_on(const char *ip, int port)
+{
+    if (ip == NULL || port < 1 || port > 65535)
         return NET_INVALID_SOCKET;
 
     /* Creer une socket TCP */
@@ -48,7 +54,13 @@ NetSocket network_create_server(int port)
 
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    /* Convertir l'adresse IP */
+    if (inet_pton(AF_INET, ip, &address.sin_addr) != 1)
+    {
+        printf("Adresse IP invalide\n");
+        network_close(server);
+        return NET_INVALID_SOCKET;
+    }
 
     /* Associer la socket au port */
     if (bind(server, (struct sockaddr *)&address, sizeof(address)) != 0)

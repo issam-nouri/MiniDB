@@ -1,14 +1,20 @@
 #include "network.h"
 #include <stdio.h>
 
-int main(void)
+int main(int argc, char *argv[])
 {
     if (network_init() != 0)
         return 1;
 
-    printf("Connexion au serveur...\n");
+    /* Adresse IP du serveur */
+    const char *ip = "127.0.0.1";
 
-    NetSocket client = network_connect("127.0.0.1", 5000);
+    if (argc > 1)
+        ip = argv[1];
+
+    printf("Connexion au serveur %s:5000...\n", ip);
+
+    NetSocket client = network_connect(ip, 5000);
 
     if (client == NET_INVALID_SOCKET)
     {

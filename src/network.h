@@ -24,6 +24,9 @@ int network_init(void);
 /* Creer le serveur TCP */
 NetSocket network_create_server(int port);
 
+/* Creer un serveur sur une adresse IP */
+NetSocket network_create_server_on(const char *ip, int port);
+
 /* Accepter un client */
 NetSocket network_accept(NetSocket server);
 
