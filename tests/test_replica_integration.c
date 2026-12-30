@@ -28,7 +28,7 @@ int main(void) {
     remove("replica_1.snap");
 
     /* TODO: Match exact init/open signature in Issam's src/storage.h */
-    storage_init();
+    storage_init(STORAGE_BTREE);
 
     assert(replica_init(1) == REPLICA_OK);
 

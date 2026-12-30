@@ -36,13 +36,6 @@ extern int storage_delete(const char *key);
 
 #ifdef MINIDB_USE_NETWORK
 #include "network.h"
-#ifdef _WIN32
-#include <winsock2.h>
-#define REPLICA_INVALID_SOCK INVALID_SOCKET
-#else
-#include <sys/socket.h>
-#define REPLICA_INVALID_SOCK (-1)
-#endif
 #endif
 
 typedef struct {
@@ -197,7 +190,7 @@ static int send_protocol_line(const char *line) {
     size_t len = strlen(line);
     if (network_send_all(g_state.sock, line, len) != 0) {
         network_close(g_state.sock);
-        g_state.sock = REPLICA_INVALID_SOCK;
+        g_state.sock = NET_INVALID_SOCKET;
         g_state.connected = 0;
         return -1;
     }
@@ -233,19 +226,27 @@ static int send_error(uint64_t sequence) {
     return send_protocol_line(msg);
 }
 
+/* Strips a single trailing LF or CRLF; rejects bare or embedded CR/LF */
 static int strip_eol_strict(char *buf) {
     size_t len = strlen(buf);
     if (len > 0 && buf[len - 1] == '\n') {
         buf[--len] = '\0';
-    }
-    if (len > 0 && buf[len - 1] == '\r') {
-        buf[--len] = '\0';
+        if (len > 0 && buf[len - 1] == '\r') {
+            buf[--len] = '\0';
+        }
     }
     if (strchr(buf, '\r') != NULL || strchr(buf, '\n') != NULL) {
         return -1;
     }
     return 0;
 }
+
+#ifdef MINIDB_USE_NETWORK
+/* network_receive_line() strips trailing LF/CRLF, so any remaining CR/LF is invalid */
+static bool has_cr_or_lf(const char *buf) {
+    return (strchr(buf, '\r') != NULL || strchr(buf, '\n') != NULL);
+}
+#endif
 
 #ifdef MINIDB_HAS_DELETE
 static int apply_delete_internal(uint64_t sequence, const char *key) {
@@ -297,7 +298,7 @@ int replica_init(int replica_id) {
     memset(&g_state, 0, sizeof(g_state));
     g_state.id = replica_id;
 #ifdef MINIDB_USE_NETWORK
-    g_state.sock = REPLICA_INVALID_SOCK;
+    g_state.sock = NET_INVALID_SOCKET;
 #endif
 
     int n1, n2;
@@ -339,12 +340,12 @@ int replica_connect(const char *ip, int port) {
 
     if (g_state.connected) {
         network_close(g_state.sock);
-        g_state.sock = REPLICA_INVALID_SOCK;
+        g_state.sock = NET_INVALID_SOCKET;
         g_state.connected = 0;
     }
 
     NetSocket s = network_connect(ip, port);
-    if (s == REPLICA_INVALID_SOCK) {
+    if (s == NET_INVALID_SOCKET) {
         return REPLICA_ERROR;
     }
 
@@ -356,7 +357,7 @@ int replica_connect(const char *ip, int port) {
                      g_state.id, g_state.last_seq);
     if (n < 0 || (size_t)n >= sizeof(hello)) {
         network_close(g_state.sock);
-        g_state.sock = REPLICA_INVALID_SOCK;
+        g_state.sock = NET_INVALID_SOCKET;
         g_state.connected = 0;
         return REPLICA_ERROR;
     }
@@ -450,7 +451,7 @@ void replica_close(void) {
 #ifdef MINIDB_USE_NETWORK
     if (g_state.connected) {
         network_close(g_state.sock);
-        g_state.sock = REPLICA_INVALID_SOCK;
+        g_state.sock = NET_INVALID_SOCKET;
         g_state.connected = 0;
     }
     if (g_state.net_initialized) {
@@ -575,8 +576,14 @@ int replica_handle_command(const char *line) {
 
 /* Streams exact byte count from TCP socket into g_state.snap_file */
 static int receive_snapshot_stream(uint64_t expected_seq, uint64_t expected_bytes) {
+    /* Close connection on bad declared length so unread bytes cannot desync stream */
     if (expected_bytes == 0 || expected_bytes > REPLICA_MAX_SNAPSHOT_BYTES) {
         send_error(expected_seq);
+        if (g_state.connected) {
+            network_close(g_state.sock);
+            g_state.sock = NET_INVALID_SOCKET;
+            g_state.connected = 0;
+        }
         return REPLICA_ERROR;
     }
 
@@ -600,6 +607,7 @@ static int receive_snapshot_stream(uint64_t expected_seq, uint64_t expected_byte
         size_t to_read = (remaining > sizeof(chunk_buf)) ? sizeof(chunk_buf) : (size_t)remaining;
 #ifdef _WIN32
         int n = recv(g_state.sock, chunk_buf, (int)to_read, 0);
+        if (n < 0 && WSAGetLastError() == WSAEINTR) continue;
 #else
         ssize_t n = recv(g_state.sock, chunk_buf, to_read, 0);
         if (n < 0 && errno == EINTR) continue;
@@ -608,7 +616,7 @@ static int receive_snapshot_stream(uint64_t expected_seq, uint64_t expected_byte
             fclose(fp);
             remove(tmp_path);
             network_close(g_state.sock);
-            g_state.sock = REPLICA_INVALID_SOCK;
+            g_state.sock = NET_INVALID_SOCKET;
             g_state.connected = 0;
             return REPLICA_ERROR;
         }
@@ -632,12 +640,12 @@ static int receive_snapshot_stream(uint64_t expected_seq, uint64_t expected_byte
     if (network_receive_line(g_state.sock, end_line, sizeof(end_line)) <= 0) {
         remove(tmp_path);
         network_close(g_state.sock);
-        g_state.sock = REPLICA_INVALID_SOCK;
+        g_state.sock = NET_INVALID_SOCKET;
         g_state.connected = 0;
         return REPLICA_ERROR;
     }
 
-    if (strip_eol_strict(end_line) != 0) {
+    if (has_cr_or_lf(end_line)) {
         remove(tmp_path);
         send_error(expected_seq);
         return REPLICA_ERROR;
@@ -674,7 +682,7 @@ static int receive_snapshot_stream(uint64_t expected_seq, uint64_t expected_byte
     }
 
     if (replica_restore_snapshot(g_state.snap_file) != REPLICA_OK) {
-        send_error(expected_seq);
+        if (g_state.connected) send_error(expected_seq);
         return REPLICA_ERROR;
     }
     return REPLICA_OK;
@@ -688,8 +696,13 @@ int replica_process_next_message(void) {
     char line[PROTO_CMD_MAX];
     if (network_receive_line(g_state.sock, line, sizeof(line)) <= 0) {
         network_close(g_state.sock);
-        g_state.sock = REPLICA_INVALID_SOCK;
+        g_state.sock = NET_INVALID_SOCKET;
         g_state.connected = 0;
+        return REPLICA_ERROR;
+    }
+
+    if (has_cr_or_lf(line)) {
+        send_error(0);
         return REPLICA_ERROR;
     }
 
@@ -700,10 +713,6 @@ int replica_process_next_message(void) {
         return REPLICA_ERROR;
     }
     memcpy(copy, line, len + 1);
-    if (strip_eol_strict(copy) != 0) {
-        send_error(0);
-        return REPLICA_ERROR;
-    }
 
     char *tokens[4];
     int ntok = split_tokens(copy, tokens, 4);
