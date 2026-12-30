@@ -1,9 +1,9 @@
 #include "storage.h"
-
 #include "storage_linear.h"
 #include "storage_hashmap.h"
 #include "storage_btree.h"
 #include "btree_ram.h"
+#include "storage_lsm.h"
 
 static StorageMode active_mode = STORAGE_LINEAR;
 
@@ -37,7 +37,9 @@ int storage_init(StorageMode mode)
             btree_ram_init(&ram);
             ok = 1;
             break;
-
+        case STORAGE_LSM:
+            ok = storage_lsm_init();
+            break;
         default:
             return 0;
     }
@@ -71,6 +73,9 @@ int storage_set(const char *key, int value)
         case STORAGE_BTREE_RAM:
             return btree_ram_set(&ram, key, value);
 
+        case STORAGE_LSM:
+            return storage_lsm_set(key, value);
+
         default:
             return 0;
     }
@@ -95,6 +100,23 @@ int storage_get(const char *key, int *value)
 
         case STORAGE_BTREE_RAM:
             return btree_ram_get(&ram, key, value);
+        case STORAGE_LSM:
+            return storage_lsm_get(key, value);
+        default:
+            return 0;
+    }
+}
+
+
+int storage_delete(const char *key)
+{
+    if (!initialized)
+        return 0;
+
+    switch (active_mode)
+    {
+        case STORAGE_LSM:
+            return storage_lsm_delete(key);
 
         default:
             return 0;
@@ -122,6 +144,9 @@ void storage_close(void)
 
         case STORAGE_BTREE_RAM:
             btree_ram_free(&ram);
+            break;
+        case STORAGE_LSM:
+            storage_lsm_close();
             break;
     }
 

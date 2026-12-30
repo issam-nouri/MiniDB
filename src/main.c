@@ -21,20 +21,18 @@ int main(int argc, char **argv)
     char key[50];
     int value;
 
-    /* =====================================
-       CHOIX DE L'ALGORITHME DE STOCKAGE
-       ===================================== */
 
     StorageMode mode = STORAGE_BTREE;
 
     if (argc == 2 && strcmp(argv[1], "ram") == 0)
     {
         mode = STORAGE_BTREE_RAM;
-    }
-    else if (argc > 2 ||
+    }else if (argc == 2 && strcmp(argv[1], "lsm") == 0){
+        mode = STORAGE_LSM;
+    }else if (argc > 2 ||
             (argc == 2 && strcmp(argv[1], "disk") != 0))
     {
-        fprintf(stderr, "Usage: %s [disk|ram]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [disk|ram|lsm]\n", argv[0]);
         return 1;
     }
 
@@ -46,9 +44,10 @@ int main(int argc, char **argv)
 
     if (mode == STORAGE_BTREE_RAM)
         printf("MiniDB RAM (volatile)\n");
+    else if (mode == STORAGE_LSM)
+        printf("MiniDB LSM-Tree\n");
     else
         printf("MiniDB Disk\n");
-
     while (1)
     {
         printf("MiniDB> ");
@@ -110,7 +109,30 @@ int main(int argc, char **argv)
                 printf("Usage: GET <key>\n");
             }
         }
+        /* ================= DELETE ================= */
+        else if (strcmp(operation, "DELETE") == 0){
+            char extra;
 
+            if (mode != STORAGE_LSM)
+            {
+                printf("DELETE is only available in LSM-Tree mode\n");
+            }
+            else if (sscanf(input, "%15s %49s %c", operation, key, &extra) == 2)
+            {
+                if (storage_delete(key))
+                {
+                    printf("OK: %s deleted\n", key);
+                }
+                else
+                {
+                    printf("Error: failed to delete key\n");
+                }
+            }
+            else
+            {
+                printf("Usage: DELETE <key>\n");
+            }
+        }
         /* ================= EXIT ================= */
 
         else if (strcmp(operation, "EXIT") == 0)

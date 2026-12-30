@@ -579,10 +579,3 @@ int btree_disk_insert(
 
     return 1;
 }
-
-
-
-
-
-
-
