@@ -23,4 +23,12 @@ data/lsm.wal
 /test_lsm_auto_flush_*/
 /test_foreach_*/
 /test_recovery_*/
+
+# LSM load test directories
 /test_load_10000_*/
+
+# LSM storage reset backups
+/data/lsm_backup_*/
+
+# LSM interrupted reset directory
+/data/lsm_clear.pending/

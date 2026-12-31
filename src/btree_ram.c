@@ -168,7 +168,11 @@ int btree_ram_get_status(const BTreeRam *tree, const char *key, int *value)
 }
 
 /* Parcours croissant, utile pour ecrire une SSTable triee plus tard. */
-static int ram_visit_node(const BTreeRam *tree, uint32_t page_id, BTreeRamVisitFn visit, void *context){
+static int ram_visit_node(const BTreeRam *tree,
+                          uint32_t page_id,
+                          BTreeRamVisitRawFn visit,
+                          void *context)
+{
     if (page_id == 0 || page_id >= tree->next_page)
         return 0;
 
@@ -197,8 +201,10 @@ static int ram_visit_node(const BTreeRam *tree, uint32_t page_id, BTreeRamVisitF
     return 1;
 }
 
-int btree_ram_foreach(const BTreeRam *tree,
-                      BTreeRamVisitFn visit, void *context)
+/* Parcours interne incluant les tombstones */
+int btree_ram_foreach_raw(const BTreeRam *tree,
+                          BTreeRamVisitRawFn visit,
+                          void *context)
 {
     if (tree == NULL || visit == NULL)
         return 0;
@@ -207,6 +213,44 @@ int btree_ram_foreach(const BTreeRam *tree,
         return 1;
 
     return ram_visit_node(tree, tree->root_page, visit, context);
+}
+
+/* Contexte du parcours des cles visibles */
+typedef struct
+{
+    BTreeRamVisitFn visit;
+    void *context;
+} RamVisibleContext;
+
+
+/* Ignorer les cles supprimees */
+static int ram_visible(
+    const char *key,
+    int value,
+    int deleted,
+    void *context)
+{
+    RamVisibleContext *ctx = context;
+
+    if (deleted)
+        return 1;
+
+    return ctx->visit(key, value, ctx->context);
+}
+
+
+/* Parcours public compatible avec le moteur commun */
+int btree_ram_foreach(
+    const BTreeRam *tree,
+    BTreeRamVisitFn visit,
+    void *context)
+{
+    if (visit == NULL)
+        return 0;
+
+    RamVisibleContext ctx = {visit, context};
+
+    return btree_ram_foreach_raw(tree, ram_visible, &ctx);
 }
 
 void btree_ram_free(BTreeRam *tree)

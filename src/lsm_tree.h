@@ -12,9 +12,15 @@
 #define LSM_MEMTABLE_MAX_KEYS 100
 #define LSM_COMPACTION_THRESHOLD 4
 
-/* Le moteur lsm-tree */
+/* Le moteur LSM-tree */
 typedef struct LSMTree {
     BTreeRam memtable;
+
+    /* Etat du moteur apres un echec de restauration
+       0 = moteur operationnel
+       1 = moteur bloque, restauration necessaire */
+    int blocked;
+
 } LSMTree;
 
 /* Initialisation */
@@ -40,6 +46,22 @@ int lsm_tree_flush(LSMTree *tree);
 
 /* Compaction manuelle des SSTables */
 int lsm_tree_compact(LSMTree *tree);
+
+/*
+ * Reinitialiser le moteur LSM-tree avant la restauration
+ * d'un snapshot.
+ *
+ * - Vider la MemTable.
+ * - Archiver les SSTables et le WAL existants.
+ * - Preserver les fichiers des autres moteurs.
+ *
+ * Precondition : moteur initialise et acces exclusif.
+ *
+ * Retour :
+ * 1 = succes
+ * 0 = echec
+ */
+int lsm_tree_clear(LSMTree *tree);
 
 /* Parcourir toutes les donnees visibles du LSM-tree
    sans doublons et sans les cles supprimees */
